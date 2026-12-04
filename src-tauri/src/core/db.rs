@@ -82,7 +82,9 @@ impl Database {
                 category TEXT NOT NULL,
                 txn_kind TEXT NOT NULL,
                 is_autopay INTEGER NOT NULL DEFAULT 0,
-                updated_at TEXT NOT NULL
+                updated_at TEXT NOT NULL,
+                vendor_tag TEXT,
+                match_aliases_json TEXT NOT NULL DEFAULT '[]'
             );
 
             CREATE TABLE IF NOT EXISTS budgets (
@@ -103,7 +105,8 @@ impl Database {
                 due_date TEXT NOT NULL,
                 cadence TEXT NOT NULL,
                 status TEXT NOT NULL,
-                created_by_agent INTEGER NOT NULL DEFAULT 0
+                created_by_agent INTEGER NOT NULL DEFAULT 0,
+                mandate_umn TEXT
             );
 
             CREATE TABLE IF NOT EXISTS sync_outbox (
@@ -151,6 +154,16 @@ impl Database {
             "ALTER TABLE settings ADD COLUMN preferred_upi_app TEXT NOT NULL DEFAULT 'system'",
             [],
         );
+        let _ = self
+            .conn
+            .execute("ALTER TABLE merchant_mappings ADD COLUMN vendor_tag TEXT", []);
+        let _ = self.conn.execute(
+            "ALTER TABLE merchant_mappings ADD COLUMN match_aliases_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
+        let _ = self
+            .conn
+            .execute("ALTER TABLE reminders ADD COLUMN mandate_umn TEXT", []);
         Ok(())
     }
 
@@ -250,12 +263,16 @@ impl Database {
             .collect::<SqlResult<Vec<_>>>()?;
 
         let mut map_stmt = self.conn.prepare(
-            "SELECT vpa_or_key, display_title, category, txn_kind, is_autopay, updated_at FROM merchant_mappings",
+            "SELECT vpa_or_key, display_title, category, txn_kind, is_autopay, updated_at, vendor_tag, match_aliases_json FROM merchant_mappings",
         )?;
         let merchant_mappings = map_stmt
             .query_map([], |r| {
                 let cat_s: String = r.get(2)?;
                 let kind_s: String = r.get(3)?;
+                let vendor_tag: Option<String> = r.get(6)?;
+                let aliases_json: String = r.get(7)?;
+                let match_aliases: Vec<String> =
+                    serde_json::from_str(&aliases_json).unwrap_or_default();
                 Ok(MerchantMapping {
                     vpa_or_key: r.get(0)?,
                     display_title: r.get(1)?,
@@ -263,6 +280,8 @@ impl Database {
                     txn_kind: parse_txn_kind(&kind_s),
                     is_autopay: r.get::<_, i64>(4)? != 0,
                     updated_at: r.get(5)?,
+                    vendor_tag,
+                    match_aliases,
                 })
             })?
             .collect::<SqlResult<Vec<_>>>()?;
@@ -286,7 +305,7 @@ impl Database {
             .collect::<SqlResult<Vec<_>>>()?;
 
         let mut rem_stmt = self.conn.prepare(
-            "SELECT id, title, merchant, amount_paise, due_date, cadence, status, created_by_agent FROM reminders",
+            "SELECT id, title, merchant, amount_paise, due_date, cadence, status, created_by_agent, mandate_umn FROM reminders",
         )?;
         let reminders = rem_stmt
             .query_map([], |r| {
@@ -306,9 +325,12 @@ impl Database {
                     status: match st_s.as_str() {
                         "VERIFIED" => ReminderStatus::Verified,
                         "PAID" => ReminderStatus::Paid,
+                        "PAUSED" => ReminderStatus::Paused,
+                        "CANCELLED" => ReminderStatus::Cancelled,
                         _ => ReminderStatus::Scheduled,
                     },
                     created_by_agent: r.get::<_, i64>(7)? != 0,
+                    mandate_umn: r.get(8)?,
                 })
             })?
             .collect::<SqlResult<Vec<_>>>()?;
@@ -440,8 +462,9 @@ impl Database {
         }
 
         for m in &state.merchant_mappings {
+            let aliases_json = serde_json::to_string(&m.match_aliases).unwrap_or_else(|_| "[]".into());
             tx.execute(
-                "INSERT INTO merchant_mappings (vpa_or_key, display_title, category, txn_kind, is_autopay, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO merchant_mappings (vpa_or_key, display_title, category, txn_kind, is_autopay, updated_at, vendor_tag, match_aliases_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     m.vpa_or_key,
                     m.display_title,
@@ -449,6 +472,8 @@ impl Database {
                     m.txn_kind.as_str(),
                     i64::from(m.is_autopay),
                     m.updated_at,
+                    m.vendor_tag,
+                    aliases_json,
                 ],
             )?;
         }
@@ -470,7 +495,7 @@ impl Database {
 
         for r in &state.reminders {
             tx.execute(
-                "INSERT INTO reminders (id, title, merchant, amount_paise, due_date, cadence, status, created_by_agent) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO reminders (id, title, merchant, amount_paise, due_date, cadence, status, created_by_agent, mandate_umn) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     r.id,
                     r.title,
@@ -485,8 +510,11 @@ impl Database {
                         ReminderStatus::Scheduled => "SCHEDULED",
                         ReminderStatus::Verified => "VERIFIED",
                         ReminderStatus::Paid => "PAID",
+                        ReminderStatus::Paused => "PAUSED",
+                        ReminderStatus::Cancelled => "CANCELLED",
                     },
                     i64::from(r.created_by_agent),
+                    r.mandate_umn,
                 ],
             )?;
         }

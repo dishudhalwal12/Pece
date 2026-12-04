@@ -152,6 +152,10 @@ pub struct MerchantMapping {
     pub txn_kind: TxnKind,
     pub is_autopay: bool,
     pub updated_at: String,
+    #[serde(default)]
+    pub vendor_tag: Option<String>,
+    #[serde(default)]
+    pub match_aliases: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,6 +182,8 @@ pub enum ReminderStatus {
     Scheduled,
     Verified,
     Paid,
+    Paused,
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,6 +196,8 @@ pub struct Reminder {
     pub cadence: Cadence,
     pub status: ReminderStatus,
     pub created_by_agent: bool,
+    #[serde(default)]
+    pub mandate_umn: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

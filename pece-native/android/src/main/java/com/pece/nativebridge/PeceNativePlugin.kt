@@ -445,14 +445,18 @@ class PeceNativePlugin(private val activity: Activity) : Plugin(activity) {
                     if (!PeceNotificationListenerService.isAuthenticBankSmsInboxMessage(sender, body)) {
                         continue
                     }
+                    val normalizedSender = PeceNotificationListenerService.normalizeDltSender(sender)
                     val alertId = PeceNotificationListenerService.sha256Short(
-                        "sms|$msgMs|$sender|$body"
+                        "sms|${msgMs / 60000L}|$normalizedSender|$body"
                     )
                     val obj = JSObject()
                     obj.put("alertId", alertId)
-                    obj.put("title", sender)
+                    obj.put("title", normalizedSender)
                     obj.put("body", body)
-                    obj.put("rawText", if (sender.isNotEmpty()) "$sender · $body" else body)
+                    obj.put(
+                        "rawText",
+                        if (normalizedSender.isNotEmpty()) "$normalizedSender · $body" else body
+                    )
                     obj.put("sourceApp", "Bank SMS")
                     obj.put("packageName", "android.sms")
                     obj.put("timestamp", PeceNotificationListenerService.formatIstIso(msgMs))

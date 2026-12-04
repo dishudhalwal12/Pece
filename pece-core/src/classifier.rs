@@ -339,11 +339,115 @@ pub fn classify_indian_transaction(
         };
     }
 
-    // 2. SIP / Mutual Fund / Clearing Corp detection -> always TxnKind::Investment
-    let investment_brand: Option<&'static str> = if hay.contains("zerodha") {
-        Some("Zerodha SIP")
-    } else if hay.contains("coin by zerodha") {
-        Some("Coin by Zerodha SIP")
+    // 2. Reversal / Refund / Incoming Broker Payout Credits (before outgoing SIP rules!)
+    if effective_credit || hay.contains("upi/reversal") {
+        if hay.contains("itdtax")
+            || hay.contains("income tax refund")
+            || hay.contains("itd tax refund")
+        {
+            return ClassifiedNarration {
+                title: "Income Tax Refund".into(),
+                merchant: "Income Tax Department".into(),
+                vpa: effective_vpa,
+                utr: effective_utr,
+                category: Category::Salary,
+                txn_kind: TxnKind::Income,
+                brand_key: "bank_in".into(),
+                is_autopay: false,
+                needs_review: false,
+            };
+        }
+        if hay.contains("upi/reversal")
+            || contains_token_word(&hay, "reversal")
+            || contains_token_word(&hay, "refund")
+            || hay.contains("refunded")
+        {
+            return ClassifiedNarration {
+                title: "UPI Reversal · Refund".into(),
+                merchant: "UPI Reversal".into(),
+                vpa: effective_vpa,
+                utr: effective_utr,
+                category: Category::Transfer,
+                txn_kind: TxnKind::Income,
+                brand_key: "bank_in".into(),
+                is_autopay: false,
+                needs_review: false,
+            };
+        }
+        if contains_token_word(&hay, "cashback") {
+            return ClassifiedNarration {
+                title: "Cashback · Refund".into(),
+                merchant: "Cashback".into(),
+                vpa: effective_vpa,
+                utr: effective_utr,
+                category: Category::Transfer,
+                txn_kind: TxnKind::Income,
+                brand_key: "bank_in".into(),
+                is_autopay: false,
+                needs_review: false,
+            };
+        }
+        // Incoming investment payouts / withdrawals (e.g. NEXTBILLION / Groww / Zerodha)
+        let is_dividend = hay.contains("fnldiv")
+            || contains_token_word(&hay, "div")
+            || hay.contains("dividend")
+            || hay.contains("achcr");
+        if !is_dividend {
+            if hay.contains("nextbillion") || hay.contains("groww") {
+                return ClassifiedNarration {
+                    title: "Groww · Withdrawal / Payout".into(),
+                    merchant: "Groww".into(),
+                    vpa: effective_vpa,
+                    utr: effective_utr,
+                    category: Category::Salary,
+                    txn_kind: TxnKind::Income,
+                    brand_key: "bank_in".into(),
+                    is_autopay: false,
+                    needs_review: false,
+                };
+            }
+            if hay.contains("zerodha") {
+                return ClassifiedNarration {
+                    title: "Zerodha · Withdrawal / Payout".into(),
+                    merchant: "Zerodha".into(),
+                    vpa: effective_vpa,
+                    utr: effective_utr,
+                    category: Category::Salary,
+                    txn_kind: TxnKind::Income,
+                    brand_key: "bank_in".into(),
+                    is_autopay: false,
+                    needs_review: false,
+                };
+            }
+            if hay.contains("upstox") || hay.contains("angel one") || hay.contains("angelone")
+                || hay.contains("kuvera") || hay.contains("indmoney") || contains_token_word(&hay, "dhan")
+            {
+                let label = if !raw_party.is_empty() {
+                    format!("{} · Payout", normalize_title_case(&raw_party))
+                } else {
+                    "Investment Payout".into()
+                };
+                return ClassifiedNarration {
+                    title: label.clone(),
+                    merchant: label,
+                    vpa: effective_vpa,
+                    utr: effective_utr,
+                    category: Category::Salary,
+                    txn_kind: TxnKind::Income,
+                    brand_key: "bank_in".into(),
+                    is_autopay: false,
+                    needs_review: false,
+                };
+            }
+        }
+    }
+
+    // 2b. SIP / Mutual Fund / Broker Investment detection (outgoing) -> TxnKind::Investment
+    let investment_brand: Option<&'static str> = if hay.contains("zerodha")
+        || hay.contains("coin by zerodha")
+        || contains_token_word(&hay, "kite")
+    {
+        Some("Zerodha · Kite / SIP")
     } else if hay.contains("hdfcmf") || hay.contains("hdfc mutual") {
         Some("HDFC Mutual Fund SIP")
     } else if hay.contains("canrobmfsip") || hay.contains("canara robeco") {
@@ -354,10 +458,18 @@ pub fn classify_indian_transaction(
         Some("Nippon India SIP")
     } else if hay.contains("bsestarmfr") || hay.contains("bse star") {
         Some("BSE Star MF SIP")
+    } else if hay.contains("iccl-groww")
+        || hay.contains("iccl.groww")
+        || hay.contains("nextbillion")
+        || hay.contains("groww")
+    {
+        if hay.contains("sip") || hay.contains("mutual fund") || hay.contains("mandate") {
+            Some("Groww · Mutual Fund SIP")
+        } else {
+            Some("Groww · Investment")
+        }
     } else if hay.contains("indiancl") || hay.contains("indianci") || hay.contains("indian clearing") || hay.contains("iccl") {
         Some("Indian Clearing Corp SIP")
-    } else if hay.contains("nextbillion") || hay.contains("groww") {
-        Some("Groww (Nextbillion) SIP")
     } else if hay.contains("kuvera") {
         Some("Kuvera SIP")
     } else if hay.contains("indmoney") {
@@ -365,9 +477,11 @@ pub fn classify_indian_transaction(
     } else if hay.contains("paytm money") {
         Some("Paytm Money SIP")
     } else if hay.contains("upstox") {
-        Some("Upstox SIP")
+        Some("Upstox · Investment")
     } else if hay.contains("angel one") || hay.contains("angelone") {
-        Some("Angel One SIP")
+        Some("Angel One · Investment")
+    } else if contains_token_word(&hay, "dhan") && (hay.contains("brok") || hay.contains("sec") || hay.contains("invest") || effective_vpa.contains("dhan")) {
+        Some("Dhan · Investment")
     } else if hay.contains("mfcentral") || hay.contains("cams") || hay.contains("kfintech") {
         Some("Mutual Fund SIP")
     } else if contains_token_word(&hay, "nps") {
@@ -402,8 +516,57 @@ pub fn classify_indian_transaction(
         };
     }
 
-    // 3. Credits: Salary, Tax Refunds, Dividends, Bank Interest, P2P Receipts
+    // 3. Credits: Salary, Tax Refunds, Dividends, Bank Interest, Merchant Refunds, P2P Receipts
     if effective_credit {
+        if hay.contains("myntra") {
+            return ClassifiedNarration {
+                title: "Myntra".into(),
+                merchant: "Myntra".into(),
+                vpa: effective_vpa,
+                utr: effective_utr,
+                category: Category::Shopping,
+                txn_kind: TxnKind::Income,
+                brand_key: "myntra".into(),
+                is_autopay: false,
+                needs_review: false,
+            };
+        }
+        if hay.contains("amazon") || hay.contains("flipkart") || hay.contains("ajio") || hay.contains("nykaa") {
+            let (m, b) = if hay.contains("amazon") {
+                ("Amazon", "amazon")
+            } else if hay.contains("flipkart") {
+                ("Flipkart", "flipkart")
+            } else if hay.contains("ajio") {
+                ("Ajio", "shopping")
+            } else {
+                ("Nykaa", "shopping")
+            };
+            return ClassifiedNarration {
+                title: m.into(),
+                merchant: m.into(),
+                vpa: effective_vpa,
+                utr: effective_utr,
+                category: Category::Shopping,
+                txn_kind: TxnKind::Income,
+                brand_key: b.into(),
+                is_autopay: false,
+                needs_review: false,
+            };
+        }
+        if hay.contains("swiggy") || hay.contains("zomato") {
+            let m = if hay.contains("swiggy") { "Swiggy" } else { "Zomato" };
+            return ClassifiedNarration {
+                title: m.into(),
+                merchant: m.into(),
+                vpa: effective_vpa,
+                utr: effective_utr,
+                category: Category::Food,
+                txn_kind: TxnKind::Income,
+                brand_key: "swiggy".into(),
+                is_autopay: false,
+                needs_review: false,
+            };
+        }
         if hay.contains("itdtax") || hay.contains("income tax refund") || hay.contains("itd tax refund") {
             return ClassifiedNarration {
                 title: "Income Tax Refund".into(),
@@ -534,10 +697,33 @@ pub fn classify_indian_transaction(
         };
     }
 
+    // 3b. ATM Cash Withdrawal (takes precedence over street location "at MG ROAD")
+    if !effective_credit
+        && (hay.contains("atm cash")
+            || hay.contains("cash withdrawn")
+            || hay.contains("withdrawn at")
+            || hay.contains("atm wdl"))
+    {
+        return ClassifiedNarration {
+            title: "ATM Cash Withdrawal".into(),
+            merchant: "ATM Cash Withdrawal".into(),
+            vpa: effective_vpa,
+            utr: effective_utr,
+            category: Category::Other,
+            txn_kind: TxnKind::Expense,
+            brand_key: "bank".into(),
+            is_autopay: false,
+            needs_review: true,
+        };
+    }
+
     // 4. Outgoing Merchant / Brand / Charge / P2P Classification (100+ Indian patterns)
     let brand_match: Option<(&str, Category, &'static str, bool)> = if hay.contains("jio prep") || hay.contains("jioinapp") || hay.contains("jiofiber") || contains_token_word(&hay, "jio") || hay.contains("jiopay") {
         Some((if hay.contains("jiofiber") { "JioFiber" } else { "Jio Recharge" }, Category::Bills, "jio", true))
-    } else if hay.contains("airtel") {
+    } else if hay.contains("airtel")
+        && (!hay.contains("airtel payments bank")
+            || raw_party.to_ascii_lowercase().contains("airtel"))
+    {
         Some(("Airtel", Category::Bills, "bills", true))
     } else if hay.contains("vodafone") || contains_token_word(&hay, "vi") || hay.contains("vi prepaid") {
         Some(("Vi Telecom", Category::Bills, "bills", true))
@@ -573,7 +759,7 @@ pub fn classify_indian_transaction(
         Some(("Zepto", Category::Shopping, "shopping", false))
     } else if hay.contains("instamart") {
         Some(("Swiggy Instamart", Category::Shopping, "swiggy", false))
-    } else if hay.contains("blue tokai") {
+    } else if hay.contains("blue tokai") || hay.contains("bluetokai") {
         Some(("Blue Tokai Coffee", Category::Food, "coffee", false))
     } else if hay.contains("starbucks") {
         Some(("Starbucks", Category::Food, "coffee", false))
@@ -749,7 +935,32 @@ pub fn classify_indian_transaction(
 
     // 5. Fallback for empty counterparty + mode OR clean personal ALLCAPS name (Vikrant, Pawan Jo, etc.)
     if raw_party.is_empty() {
-        let fallback_title = format_mode_fallback_title(mode_hint, false);
+        let is_atm = contains_token_word(&hay, "atm")
+            || hay.contains("cash withdrawn")
+            || hay.contains("withdrawn at");
+        let is_card_spend = (hay.contains("credit card") || hay.contains("debit card") || hay.contains("card ending") || hay.contains("pos "))
+            && (hay.contains("spent") || hay.contains("used") || hay.contains("debited"));
+        let fallback_title = if is_atm {
+            "ATM Cash Withdrawal".into()
+        } else if is_card_spend {
+            "Card Spend".into()
+        } else if !mode_hint.trim().is_empty() {
+            format_mode_fallback_title(mode_hint, false)
+        } else if hay.contains("sbi") || hay.contains("sbipsg") || hay.contains("sbiinb") {
+            "Bank Transfer (SBI)".into()
+        } else if hay.contains("hdfc") {
+            "Bank Transfer (HDFC)".into()
+        } else if hay.contains("icici") {
+            "Bank Transfer (ICICI)".into()
+        } else if hay.contains("axis") {
+            "Bank Transfer (Axis)".into()
+        } else if hay.contains("kotak") {
+            "Bank Transfer (Kotak)".into()
+        } else if hay.contains("upi") {
+            "UPI Transfer".into()
+        } else {
+            "Bank Transfer".into()
+        };
         let is_bank_op = !mode_hint.trim().is_empty();
         let cat = if is_bank_op && (hay.contains("chrg") || hay.contains("fee") || hay.contains("amc") || hay.contains("ecs")) {
             Category::Bills
@@ -758,15 +969,22 @@ pub fn classify_indian_transaction(
         } else {
             Category::Other
         };
-        let needs_review = !is_bank_op || effective_vpa.starts_with("paytmqr");
-        let b_key = if is_bank_op {
+        let needs_review = if !effective_vpa.is_empty() {
+            true
+        } else {
+            !is_bank_op || matches!(
+                fallback_title.as_str(),
+                "ATM Cash Withdrawal" | "Card Spend" | "UPI Transfer" | "Bank Transfer"
+            ) || fallback_title.starts_with("Bank Transfer (")
+        };
+        let b_key = if is_bank_op || fallback_title.starts_with("Bank Transfer") || is_atm || is_card_spend {
             "bank"
         } else if !effective_vpa.is_empty() {
             "p2p"
         } else {
             "upi"
         };
-        let label = if !is_bank_op && !effective_vpa.is_empty() {
+        let label = if !is_bank_op && !effective_vpa.is_empty() && !hay.contains("sbipsg") {
             effective_vpa.clone()
         } else {
             fallback_title

@@ -31,6 +31,33 @@ pub struct ParsedAlert {
     pub occurred_at_ist: String,
     pub notes: String,
     pub brand_key: String,
+    pub account_tail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MandateEventKind {
+    CreatedOrModified,
+    PreDebit,
+    RevokedOrCancelled,
+    Paused,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedMandate {
+    pub event_kind: MandateEventKind,
+    pub umn: String,
+    pub merchant: String,
+    pub amount_paise: i64,
+    pub due_date: String,
+    pub cadence_monthly: bool,
+    pub occurred_at_ist: String,
+    pub source_app: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum AlertParseOutcome {
+    Transaction(ParsedAlert),
+    Mandate(ParsedMandate),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -328,11 +355,147 @@ fn contains_word(hay_lower: &str, needle: &str) -> bool {
         .any(|tok| tok == needle)
 }
 
+pub fn normalize_dlt_sender(sender: &str) -> String {
+    let mut s = sender.trim().to_ascii_uppercase();
+    if s.is_empty() {
+        return s;
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() > 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b'-'
+    {
+        s = s[3..].to_string();
+    }
+    if s.len() > 2 {
+        let tail = s.as_bytes();
+        let n = tail.len();
+        if tail[n - 2] == b'-' && matches!(tail[n - 1], b'T' | b'S' | b'G' | b'P') {
+            s.truncate(n - 2);
+        }
+    }
+    s.trim().to_string()
+}
+
+pub fn is_promotional_sender(sender: &str) -> bool {
+    let clean = sender.trim();
+    if clean.is_empty() {
+        return false;
+    }
+    if clean.to_ascii_uppercase().ends_with("-P") {
+        return true;
+    }
+    let digits_only = clean.strip_prefix('+').unwrap_or(clean);
+    (5..=15).contains(&digits_only.len()) && digits_only.chars().all(|c| c.is_ascii_digit())
+}
+
+pub fn is_dlt_header(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(' ') {
+        return false;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let b = upper.as_bytes();
+    // Raw DLT sender format like AX-SBIPSG-T, AD-SBIPSG-T, VM-HDFCBK-S
+    if b.len() >= 7
+        && b.len() <= 16
+        && b[0].is_ascii_alphabetic()
+        && b[1].is_ascii_alphabetic()
+        && b[2] == b'-'
+        && (upper.ends_with("-T")
+            || upper.ends_with("-S")
+            || upper.ends_with("-G")
+            || upper.ends_with("-P"))
+    {
+        return true;
+    }
+    let norm = normalize_dlt_sender(&upper);
+    matches!(
+        norm.as_str(),
+        "SBIPSG"
+            | "SBIINB"
+            | "SBICRD"
+            | "SBIUPI"
+            | "SBIYNO"
+            | "HDFCBK"
+            | "HDFCBL"
+            | "HDFCCC"
+            | "ICICIB"
+            | "ICICIT"
+            | "AXISBK"
+            | "AXISBN"
+            | "KOTAKB"
+            | "KOTAKM"
+            | "PNBSMS"
+            | "PNBBNK"
+            | "BOBSMS"
+            | "BOBTXN"
+            | "CNRB"
+            | "CNRBNK"
+            | "IDFCFB"
+            | "IDFCBK"
+            | "INDBNK"
+            | "INDUSB"
+            | "YESBNK"
+            | "FEDBNK"
+            | "FEDB"
+            | "AIRBNK"
+            | "IPPB"
+            | "PAYTMB"
+            | "JIOBNK"
+            | "FIOMON"
+            | "JUPITR"
+            | "SLICEB"
+            | "ONECARD"
+            | "SBIBNK"
+            | "SBIBANK"
+            | "UBOI"
+            | "BOISMS"
+            | "CENTBK"
+            | "IABANK"
+    )
+}
+
+fn is_mandate_lifecycle_text(lower: &str) -> bool {
+    let has_mandate = lower.contains("upi mandate")
+        || lower.contains("upi-mandate")
+        || lower.contains("e-mandate")
+        || lower.contains("emandate")
+        || contains_word(lower, "mandate")
+        || contains_word(lower, "autopay")
+        || lower.contains("umn:");
+    if !has_mandate {
+        return false;
+    }
+    lower.contains("will be debited")
+        || lower.contains("pre-debit")
+        || lower.contains("pre debit")
+        || lower.contains("created")
+        || lower.contains("modified")
+        || lower.contains("set up")
+        || lower.contains("revoked")
+        || lower.contains("cancelled")
+        || lower.contains("canceled")
+        || lower.contains("paused")
+        || lower.contains("suspended")
+        || lower.contains("deactivated")
+        || lower.contains("terminated")
+        || lower.contains("debited")
+}
+
 /// On-device privacy & 3-layer Anti-Loan / Promo Spam Shield executed BEFORE parsing/storage.
 pub fn run_privacy_noise_guard(raw_text: &str) -> GuardVerdict {
-    let lower = raw_text.trim().to_ascii_lowercase();
+    let trimmed = raw_text.trim();
+    let lower = trimmed.to_ascii_lowercase();
     if lower.is_empty() {
         return GuardVerdict::BlockNonTransaction("Empty alert text");
+    }
+
+    if let Some((prefix, _)) = trimmed.split_once(" · ") {
+        if is_promotional_sender(prefix) {
+            return GuardVerdict::BlockPromo("Blocked promotional or numeric SMS sender");
+        }
     }
 
     const URL_MARKERS: &[&str] = &[
@@ -366,7 +529,16 @@ pub fn run_privacy_noise_guard(raw_text: &str) -> GuardVerdict {
         return GuardVerdict::BlockOtp("Blocked OTP / verification code before storage");
     }
 
-    const COLLECT_AND_PROMO_KEYWORDS: &[&str] = &[
+    let is_mandate = is_mandate_lifecycle_text(&lower);
+    let is_genuine_cashback = lower.contains("cashback")
+        && ["credited", "deposited", "received"]
+            .iter()
+            .any(|v| contains_word(&lower, v))
+        && ["a/c", "acct", "account", "upi", "bank", "wallet"]
+            .iter()
+            .any(|c| lower.contains(c));
+
+    const HARD_COLLECT_AND_SPAM: &[&str] = &[
         "has requested",
         "requesting",
         "collect request",
@@ -383,7 +555,6 @@ pub fn run_privacy_noise_guard(raw_text: &str) -> GuardVerdict {
         "disbursal",
         "instant cash",
         "wallet bonus",
-        "cashback",
         "offer",
         "win",
         "reward",
@@ -393,19 +564,28 @@ pub fn run_privacy_noise_guard(raw_text: &str) -> GuardVerdict {
         "scratch card",
         "use code",
         "coupon",
-        "due on",
-        "reminder",
-        "due reminder",
         "declined",
         "failed",
         "unsuccessful",
         "insufficient",
     ];
-    if COLLECT_AND_PROMO_KEYWORDS
+    if HARD_COLLECT_AND_SPAM
         .iter()
         .any(|k| contains_word(&lower, k))
     {
         return GuardVerdict::BlockPromo("Blocked promo, loan bait, collect request, or failed alert");
+    }
+
+    if !is_mandate
+        && ["due on", "reminder", "due reminder"]
+            .iter()
+            .any(|k| contains_word(&lower, k))
+    {
+        return GuardVerdict::BlockPromo("Blocked non-transaction reminder notice");
+    }
+
+    if contains_word(&lower, "cashback") && !is_genuine_cashback {
+        return GuardVerdict::BlockPromo("Blocked promotional cashback offer");
     }
 
     let is_pure_balance_or_stmt = ["available balance", "avail bal", "e-statement"]
@@ -416,7 +596,7 @@ pub fn run_privacy_noise_guard(raw_text: &str) -> GuardVerdict {
     ]
     .iter()
     .any(|v| contains_word(&lower, v));
-    if is_pure_balance_or_stmt && !has_action_verb {
+    if !is_mandate && is_pure_balance_or_stmt && !has_action_verb {
         return GuardVerdict::BlockPromo("Blocked non-transaction balance/statement notice");
     }
 
@@ -506,6 +686,23 @@ pub fn parse_indian_amount_to_paise(text: &str) -> Option<i64> {
         }
     }
 
+    // SBI-style action verb followed directly by amount without Rs/INR prefix: "debited by 245.00"
+    let lbytes = lower.as_bytes();
+    for verb in ["debited by ", "credited by ", "debited for ", "credited for ", "debited with ", "credited with "] {
+        if let Some(pos) = lower.find(verb) {
+            let mut j = pos + verb.len();
+            while j < lbytes.len() && lbytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let char_idx = lower[..j].chars().count();
+            if let Some(paise) = extract_number_at(&chars, char_idx) {
+                if paise > 0 {
+                    return Some(paise);
+                }
+            }
+        }
+    }
+
     // Fallback for clean numeric string (e.g., CSV amount column like "1,36,500.00" or "-485.00")
     let trimmed = text.trim();
     if trimmed.chars().all(|c| {
@@ -587,7 +784,119 @@ pub fn extract_vpa(text: &str) -> Option<String> {
     None
 }
 
+pub fn extract_account_tail(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    for tok in lower.split(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | ';' | '.' | '(' | ')' | '[' | ']' | ':' | '-')
+    }) {
+        let clean = tok.trim();
+        if clean.len() >= 4 && (clean.starts_with('x') || clean.starts_with('*')) {
+            let trimmed_x = clean.trim_start_matches(|c| c == 'x' || c == '*');
+            if (3..=4).contains(&trimmed_x.len())
+                && trimmed_x.chars().all(|c| c.is_ascii_digit())
+            {
+                return trimmed_x.to_string();
+            }
+        }
+    }
+    // Check "a/c ending 1234" or "card ending 4512"
+    for marker in ["ending ", "card *", "a/c no. ", "a/c no "] {
+        if let Some(pos) = lower.find(marker) {
+            let rest = lower[pos + marker.len()..].trim();
+            let digits: String = rest
+                .trim_start_matches(|c| c == 'x' || c == '*')
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if (3..=4).contains(&digits.len()) {
+                return digits;
+            }
+        }
+    }
+    String::new()
+}
+
+pub fn extract_mandate_umn(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    for marker in ["umn:", "umn "] {
+        if let Some(pos) = lower.find(marker) {
+            let rest = text[pos + marker.len()..].trim_start();
+            let umn: String = rest
+                .chars()
+                .take_while(|c| !c.is_whitespace() && !matches!(c, ',' | ')' | ']' | ';' | '"'))
+                .collect();
+            let umn = umn.trim_end_matches('.');
+            if umn.len() >= 6 {
+                return Some(umn.to_string());
+            }
+        }
+    }
+    None
+}
+
 pub fn extract_utr_reference(text: &str) -> Option<String> {
+    let upper = text.to_ascii_uppercase();
+
+    // 1. [UPI/REVERSAL/<utr>/<hhmm>] or UPI/CR/<utr> / UPI/DR/<utr> / UPI/REV/<utr>
+    for prefix in ["UPI/REVERSAL/", "UPI/REV/", "UPI/CR/", "UPI/DR/"] {
+        if let Some(pos) = upper.find(prefix) {
+            let rest = &text[pos + prefix.len()..];
+            let seg = rest
+                .split(|c: char| matches!(c, '/' | ']' | ' ' | ',' | ';'))
+                .next()
+                .unwrap_or("")
+                .trim();
+            if seg.len() >= 8 && seg.chars().all(|c| c.is_ascii_alphanumeric()) {
+                return Some(seg.to_string());
+            }
+        }
+    }
+
+    // 2. Explicit labels: IMPS Ref#, Refno, Ref No, UTR, Txn ID
+    let lower = text.to_ascii_lowercase();
+    for marker in [
+        "imps ref#",
+        "imps ref no",
+        "imps ref",
+        "refno",
+        "ref no.",
+        "ref no",
+        "ref#",
+        "utr:",
+        "utr no",
+        "utr ",
+        "txn id",
+        "transaction id",
+        "rrn",
+    ] {
+        if let Some(pos) = lower.find(marker) {
+            let mut rest = &text[pos + marker.len()..];
+            rest = rest.trim_start_matches(|c: char| {
+                c.is_whitespace() || matches!(c, ':' | '#' | '.' | '-' | '/')
+            });
+            let tok: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .collect();
+            if tok.len() >= 8
+                && (tok.chars().all(|c| c.is_ascii_digit())
+                    || tok.to_ascii_uppercase().starts_with("CMS")
+                    || (tok.len() >= 11 && tok.chars().filter(|c| c.is_ascii_digit()).count() >= 8))
+            {
+                return Some(tok);
+            }
+        }
+    }
+
+    // 3. NEFT*IFSC*CMS123456*ENTITY
+    for tok in text.split(|c: char| c.is_whitespace() || matches!(c, '*' | '/' | ',' | ')' | '(')) {
+        let up = tok.trim().to_ascii_uppercase();
+        if up.starts_with("CMS") && up.len() >= 8 && up[3..].chars().all(|c| c.is_ascii_digit()) {
+            return Some(tok.trim().to_string());
+        }
+    }
+
+    // 4. Fallback: exact 12-digit UPI RRN/UTR
     for token in text.split(|c: char| !c.is_ascii_alphanumeric()) {
         if token.len() == 12 && token.chars().all(|c| c.is_ascii_digit()) {
             return Some(token.to_string());
@@ -596,25 +905,121 @@ pub fn extract_utr_reference(text: &str) -> Option<String> {
     None
 }
 
-fn is_placeholder_counterparty(name: &str) -> bool {
-    let lower = name.trim().to_ascii_lowercase();
+pub fn is_placeholder_counterparty(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || is_dlt_header(trimmed) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with(" bank")
+        || lower.ends_with(" bank a")
+        || lower.ends_with(" bank a/c")
+        || lower.ends_with(" payments bank")
+        || lower.ends_with(" payments bank a")
+        || lower.contains("bank a/c")
+    {
+        return true;
+    }
+    if parse_indian_amount_to_paise(trimmed).is_some()
+        || lower.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | '/' | 'x' | '*'))
+        || ((lower.starts_with('x') || lower.starts_with('*'))
+            && lower.chars().filter(|c| c.is_ascii_digit()).count() >= 3
+            && !lower.contains(' '))
+    {
+        return true;
+    }
     matches!(
         lower.as_str(),
         "" | "you"
             | "your"
             | "your account"
             | "your a/c"
+            | "your a"
             | "me"
             | "self"
             | "local merchant"
             | "upi merchant"
             | "unknown upi payee"
+            | "rs"
+            | "rs."
+            | "inr"
+            | "rupees"
+            | "rupee"
+            | "amount"
+            | "amt"
+            | "bank"
+            | "sbi"
+            | "sbi bank"
+            | "hdfc"
+            | "hdfc bank"
+            | "icici"
+            | "icici bank"
+            | "axis"
+            | "axis bank"
+            | "kotak"
+            | "kotak bank"
+            | "pnb"
+            | "bob"
+            | "canara"
+            | "idfc"
+            | "indusind"
+            | "yes bank"
+            | "federal"
+            | "a/c"
+            | "acct"
+            | "account"
+            | "transfer"
+            | "by transfer"
+            | "by a/c"
+            | "debit"
+            | "debited"
+            | "credit"
+            | "credited"
+            | "credit for"
+            | "has credit"
+            | "upi"
+            | "imps"
+            | "neft"
+            | "rtgs"
+            | "atm"
+            | "pos"
+            | "mandate"
+            | "upi mandate"
+            | "autopay"
+            | "ref"
+            | "refno"
+            | "ref no"
+            | "utr"
+            | "txns"
+            | "txn"
+            | "bal"
+            | "avl bal"
+            | "available balance"
+            | "mobile"
+            | "linked to"
+            | "a/c linked"
+            | "customer"
+            | "dear customer"
+            | "user"
+            | "bank sms"
+            | "not done"
+            | "if not done"
     )
 }
 
-fn is_generic_notification_title(title: &str) -> bool {
-    let lower = title.trim().to_ascii_lowercase();
-    if lower.is_empty() {
+pub fn is_generic_notification_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty() || is_dlt_header(trimmed) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with(" bank")
+        || lower.ends_with(" bank a")
+        || lower.ends_with(" bank a/c")
+        || lower.ends_with(" payments bank")
+        || lower.ends_with(" payments bank a")
+        || lower.contains("bank a/c")
+    {
         return true;
     }
     [
@@ -633,34 +1038,215 @@ fn is_generic_notification_title(title: &str) -> bool {
         "transaction alert",
         "alert",
         "upi",
+        "sbi",
+        "state bank of india",
+        "hdfc bank",
+        "icici bank",
+        "axis bank",
+        "kotak bank",
     ]
     .iter()
     .any(|g| lower == *g || lower.starts_with(&format!("{g} ")))
 }
 
-fn extract_merchant_phrase(text: &str) -> String {
-    let lower = text.to_ascii_lowercase();
-    for marker in [" to ", " for ", " at ", " from ", " vpa ", " info "] {
+fn trim_trailing_bank_clauses(s: &str) -> &str {
+    let lower = s.to_ascii_lowercase();
+    let mut end_idx = s.len();
+    for stop in [
+        " via ",
+        " on ",
+        " refno",
+        " ref no",
+        " ref#",
+        " ref ",
+        " (imps",
+        " (ref",
+        " (utr",
+        " upi ",
+        " utr ",
+        " bal ",
+        " avl ",
+        " avbl",
+        " available bal",
+        " if not done",
+        " not you",
+        " -sbi",
+        " -hdfc",
+        " -icici",
+        " -axis",
+        " -kotak",
+        " sms block",
+    ] {
+        if let Some(pos) = lower.find(stop) {
+            end_idx = end_idx.min(pos);
+        }
+    }
+    s[..end_idx]
+        .trim()
+        .trim_matches(|c: char| matches!(c, '.' | ',' | ';' | '-' | ')' | '('))
+        .trim()
+}
+
+fn extract_bank_sms_counterparty(body: &str) -> String {
+    let lower = body.to_ascii_lowercase();
+
+    // 1. Reversal tags stay empty so classifier assigns clean "UPI Reversal · Refund"
+    if lower.contains("upi/reversal") || lower.contains("upi/rev/") {
+        return String::new();
+    }
+
+    // 2. SBI IMPS/credit linked mobile: "by a/c linked to mobile 1XXXXXX111-MYNTRA DES (IMPS Ref# 633819761716)"
+    for marker in ["linked to mobile ", "a/c linked to ", "linked to "] {
         if let Some(pos) = lower.find(marker) {
+            let rest = body[pos + marker.len()..].trim();
+            if let Some((_, rhs)) = rest.split_once('-') {
+                let first_seg = rhs
+                    .split(&['\n', '|', ';'][..])
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                let cleaned = trim_trailing_bank_clauses(first_seg);
+                let cleaned = cleaned.strip_suffix(" DES").unwrap_or(cleaned).trim();
+                if !cleaned.is_empty() && !is_placeholder_counterparty(cleaned) {
+                    return clean_title_case(cleaned);
+                }
+            }
+        }
+    }
+
+    // 3. SBI / ICICI / HDFC explicit transfer target: "trf to <NAME> Refno", "transfer to <NAME> Ref"
+    for marker in ["trf to ", "transferred to ", "transfer to "] {
+        if let Some(pos) = lower.find(marker) {
+            let rest = body[pos + marker.len()..].trim();
+            let cand = rest
+                .split(&['.', '\n', '|', ';'][..])
+                .next()
+                .unwrap_or("")
+                .trim();
+            let sliced = trim_trailing_bank_clauses(cand);
+            if !sliced.is_empty()
+                && sliced.len() <= 48
+                && !sliced.contains('@')
+                && !is_placeholder_counterparty(sliced)
+            {
+                return clean_title_case(sliced);
+            }
+        }
+    }
+
+    // 4. VPA with friendly name in parens: "VPA swiggy@axisbank (Swiggy)"
+    if let Some(vpa_pos) = lower.find("vpa ") {
+        let rest = &body[vpa_pos + 4..];
+        if let Some(lp) = rest.find('(') {
+            if lp < 56 {
+                if let Some(rp) = rest[lp + 1..].find(')') {
+                    let inside = trim_trailing_bank_clauses(&rest[lp + 1..lp + 1 + rp]);
+                    if !inside.is_empty() && !is_placeholder_counterparty(inside) {
+                        return clean_title_case(inside);
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. "Info: UPI/<utr>/<NAME>" or "Info: <NAME>"
+    for marker in ["info:", "info "] {
+        if let Some(pos) = lower.find(marker) {
+            let rest = body[pos + marker.len()..].trim();
+            let first = rest
+                .split(&['.', '\n', '|', ';'][..])
+                .next()
+                .unwrap_or("")
+                .trim();
+            if first.to_ascii_uppercase().starts_with("UPI/") || first.to_ascii_uppercase().starts_with("UPI-") {
+                let structured = extract_structured_narration(first);
+                if !structured.counterparty.is_empty()
+                    && !is_placeholder_counterparty(&structured.counterparty)
+                {
+                    return normalize_title_case(&structured.counterparty);
+                }
+            } else {
+                let sliced = trim_trailing_bank_clauses(first);
+                if !sliced.is_empty() && !is_placeholder_counterparty(sliced) && !sliced.contains('@') {
+                    return clean_title_case(sliced);
+                }
+            }
+        }
+    }
+
+    // 6. Embedded NEFT* / IMPS* / RTGS*
+    for prefix in ["NEFT*", "IMPS*", "RTGS*"] {
+        if let Some(pos) = body.to_ascii_uppercase().find(prefix) {
+            let rest = body[pos..]
+                .split(&[' ', '.', ',', ';', '\n'][..])
+                .next()
+                .unwrap_or("");
+            let structured = extract_structured_narration(rest);
+            if !structured.counterparty.is_empty()
+                && !is_placeholder_counterparty(&structured.counterparty)
+            {
+                return normalize_title_case(&structured.counterparty);
+            }
+        }
+    }
+
+    // 7. Card / POS merchant: "spent at <MERCHANT> on" / "at <MERCHANT> on"
+    for marker in ["spent at ", "used at ", " at "] {
+        if let Some(pos) = lower.find(marker) {
+            let rest = body[pos + marker.len()..].trim();
+            let cand = rest
+                .split(&['.', '\n', '|', ';'][..])
+                .next()
+                .unwrap_or("")
+                .trim();
+            let sliced = trim_trailing_bank_clauses(cand);
+            if !sliced.is_empty()
+                && sliced.len() <= 48
+                && !sliced.contains('@')
+                && !is_placeholder_counterparty(sliced)
+            {
+                return clean_title_case(sliced);
+            }
+        }
+    }
+
+    String::new()
+}
+
+fn extract_merchant_phrase(text: &str) -> String {
+    let bank_extracted = extract_bank_sms_counterparty(text);
+    if !bank_extracted.is_empty() {
+        return bank_extracted;
+    }
+
+    let lower = text.to_ascii_lowercase();
+    let is_cred = detect_credit(text);
+    // On debits, "from <My Bank A/c>" is the user's own account, never the merchant!
+    let markers: &[&str] = if is_cred {
+        &[" received from ", " from ", " by ", " towards ", " to ", " at ", " vpa ", " for "]
+    } else {
+        &[" paid to ", " sent to ", " towards ", " to ", " at ", " vpa ", " for "]
+    };
+    // Never extract currency tokens ("Rs 15,000.00") after "for " / "of "
+    for marker in markers {
+        let mut search_from = 0usize;
+        while let Some(rel_pos) = lower[search_from..].find(marker) {
+            let pos = search_from + rel_pos;
             let start = pos + marker.len();
+            search_from = start;
             let rest = &text[start..];
             let candidate = rest
                 .split(&['.', '\n', '|', ';'][..])
                 .next()
                 .unwrap_or("")
                 .trim();
-            // Stop before trailing clauses like " via ", " on ", " ref", " upi"
-            let mut end_idx = candidate.len();
-            let cand_lower = candidate.to_ascii_lowercase();
-            for stop in [" via ", " on ", " ref ", " upi ", " utr ", " bal ", " avl "] {
-                if let Some(s_pos) = cand_lower.find(stop) {
-                    end_idx = end_idx.min(s_pos);
-                }
-            }
-            let sliced = candidate[..end_idx].trim();
+            let sliced = trim_trailing_bank_clauses(candidate);
             if !sliced.is_empty()
                 && sliced.len() <= 48
                 && !sliced.contains('@')
+                && !sliced.to_ascii_lowercase().starts_with("rs")
+                && !sliced.to_ascii_lowercase().starts_with("inr")
+                && !sliced.starts_with('₹')
                 && !is_placeholder_counterparty(sliced)
             {
                 return clean_title_case(sliced);
@@ -673,7 +1259,8 @@ fn extract_merchant_phrase(text: &str) -> String {
 fn clean_title_case(s: &str) -> String {
     s.split_whitespace()
         .map(|w| {
-            let mut cs = w.chars();
+            let lower = w.to_ascii_lowercase();
+            let mut cs = lower.chars();
             match cs.next() {
                 None => String::new(),
                 Some(first) => first.to_uppercase().collect::<String>() + cs.as_str(),
@@ -686,8 +1273,23 @@ fn clean_title_case(s: &str) -> String {
 fn detect_credit(raw_text: &str) -> bool {
     let lower = raw_text.to_ascii_lowercase();
 
-    // Explicit incoming P2P / credit markers take precedence over generic "sent " keywords
+    // Explicit credit, reversal & refund markers ALWAYS override generic debit words
     const EXPLICIT_CREDIT_MARKERS: &[&str] = &[
+        "has credit",
+        "credit for",
+        "credited by",
+        "credited with",
+        "credited to",
+        "is credited",
+        "has been credited",
+        "credited in",
+        "credited",
+        "upi/reversal",
+        "reversal",
+        "refunded",
+        "refund",
+        "cashback credited",
+        "cashback deposited",
         "to you",
         "sent you",
         "paid you",
@@ -696,21 +1298,24 @@ fn detect_credit(raw_text: &str) -> bool {
         "received rs",
         "received inr",
         "money received",
-        "credited",
         "got ₹",
         "got rs",
         "salary",
-        "refunded",
         "deposited",
     ];
     if EXPLICIT_CREDIT_MARKERS.iter().any(|k| lower.contains(k)) {
         return true;
     }
 
+    if lower.contains("credit card") {
+        return false;
+    }
+
     let has_credit = lower.contains("received");
     let has_debit = [
         "has been sent to",
         "sent to ",
+        "has a debit",
         "debited",
         "spent",
         "paid",
@@ -742,12 +1347,35 @@ fn month_num_from_abbr(tok: &str) -> Option<u32> {
 }
 
 pub fn normalize_indian_date_str(raw: &str) -> Option<String> {
-    let t = raw.trim().split_whitespace().next().unwrap_or(raw.trim());
+    let t = raw
+        .trim()
+        .split_whitespace()
+        .next()
+        .unwrap_or(raw.trim())
+        .trim_end_matches(&['.', ',', ';'][..]);
+    if !t.is_ascii() {
+        return None;
+    }
     if t.len() >= 10 && t.chars().nth(4) == Some('-') {
         let base = &t[..10];
         let y: u32 = base[..4].parse().ok()?;
         let m: u32 = base[5..7].parse().ok()?;
         let d: u32 = base[8..10].parse().ok()?;
+        if (1990..=2099).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d) {
+            return Some(format!("{y:04}-{m:02}-{d:02}T12:00:00+05:30"));
+        }
+    }
+
+    // Compact SBI format: 04Dec26 or 04Dec2026
+    if (t.len() == 7 || t.len() == 9)
+        && t[..2].chars().all(|c| c.is_ascii_digit())
+        && t[2..5].chars().all(|c| c.is_ascii_alphabetic())
+        && t[5..].chars().all(|c| c.is_ascii_digit())
+    {
+        let d: u32 = t[..2].parse().ok()?;
+        let m: u32 = month_num_from_abbr(&t[2..5])?;
+        let raw_y: u32 = t[5..].parse().ok()?;
+        let y = if raw_y < 100 { 2000 + raw_y } else { raw_y };
         if (1990..=2099).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d) {
             return Some(format!("{y:04}-{m:02}-{d:02}T12:00:00+05:30"));
         }
@@ -812,11 +1440,229 @@ fn normalize_timestamp_ist(ts: Option<&str>, fallback: &str) -> String {
     }
 }
 
-pub fn parse_upi_or_sms_alert(
+fn extract_body_date_ist(body: &str) -> Option<String> {
+    let lower = body.to_ascii_lowercase();
+    for marker in [" on ", " dt ", " date "] {
+        if let Some(pos) = lower.find(marker) {
+            let tok = body[pos + marker.len()..]
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_matches(|c: char| matches!(c, '.' | ',' | ';' | ')' | '('));
+            if let Some(iso) = normalize_indian_date_str(tok) {
+                return Some(iso);
+            }
+        }
+    }
+    for tok in body.split_whitespace() {
+        let clean = tok.trim_matches(|c: char| matches!(c, '.' | ',' | ';' | ')' | '('));
+        if clean.contains('/') || clean.contains('-') || (clean.len() == 7 || clean.len() == 9) {
+            if let Some(iso) = normalize_indian_date_str(clean) {
+                return Some(iso);
+            }
+        }
+    }
+    None
+}
+
+fn extract_mandate_merchant(body: &str) -> String {
+    let lower = body.to_ascii_lowercase();
+    for marker in [" towards ", " for ", " to ", " by "] {
+        if let Some(pos) = lower.find(marker) {
+            let rest = body[pos + marker.len()..].trim();
+            let mut slice = rest
+                .split(&['.', '\n', '|', ';', '('][..])
+                .next()
+                .unwrap_or("")
+                .trim();
+            for tail in [" upi mandate", " e-mandate", " mandate", " autopay", " is ", " has ", " will "] {
+                if let Some(tp) = slice.to_ascii_lowercase().find(tail) {
+                    slice = slice[..tp].trim();
+                }
+            }
+            let slice = trim_trailing_bank_clauses(slice);
+            if !slice.is_empty()
+                && slice.len() <= 48
+                && !slice.to_ascii_lowercase().starts_with("your ")
+                && !is_placeholder_counterparty(slice)
+            {
+                return clean_title_case(slice);
+            }
+        }
+    }
+    String::new()
+}
+
+fn try_parse_mandate_notice(
+    clean_body: &str,
+    raw_text: &str,
+    source_app: &str,
+    occurred_at_ist: &str,
+) -> Option<ParsedMandate> {
+    let lower = clean_body.to_ascii_lowercase();
+    let has_mandate_marker = lower.contains("upi mandate")
+        || lower.contains("upi-mandate")
+        || lower.contains("e-mandate")
+        || lower.contains("emandate")
+        || contains_word(&lower, "mandate")
+        || contains_word(&lower, "autopay")
+        || lower.contains("umn:");
+    if !has_mandate_marker {
+        return None;
+    }
+
+    let is_pre_debit = lower.contains("will be debited")
+        || lower.contains("pre-debit")
+        || lower.contains("pre debit")
+        || (lower.contains("upcoming") && lower.contains("mandate"));
+
+    let is_executed_debit = !is_pre_debit
+        && [
+            "debited by",
+            "has been debited",
+            "debited from",
+            "debited for",
+            "auto-debited",
+            "charged",
+            "deducted",
+        ]
+        .iter()
+        .any(|v| lower.contains(v));
+
+    if is_executed_debit {
+        return None;
+    }
+
+    let event_kind = if is_pre_debit {
+        MandateEventKind::PreDebit
+    } else if [
+        "revoked",
+        "cancelled",
+        "canceled",
+        "terminated",
+        "deactivated",
+        "deleted",
+    ]
+    .iter()
+    .any(|v| contains_word(&lower, v))
+    {
+        MandateEventKind::RevokedOrCancelled
+    } else if contains_word(&lower, "paused") || contains_word(&lower, "suspended") {
+        MandateEventKind::Paused
+    } else if [
+        "created",
+        "modified",
+        "set up",
+        "setup",
+        "successfully",
+        "approved",
+        "active",
+    ]
+    .iter()
+    .any(|v| lower.contains(v))
+    {
+        MandateEventKind::CreatedOrModified
+    } else {
+        return None;
+    };
+
+    let umn = extract_mandate_umn(raw_text)
+        .or_else(|| extract_vpa(raw_text))
+        .unwrap_or_default();
+    let amount_paise = parse_indian_amount_to_paise(clean_body).unwrap_or(0);
+    let due_date = extract_body_date_ist(clean_body)
+        .unwrap_or_else(|| occurred_at_ist.to_string())
+        .get(..10)
+        .unwrap_or("2026-12-15")
+        .to_string();
+
+    let party_hint = extract_mandate_merchant(clean_body);
+    let classified = classify_indian_transaction(raw_text, &party_hint, "", "", false, None);
+    let merchant = if !party_hint.is_empty() && !is_placeholder_counterparty(&party_hint) {
+        if classified.needs_review {
+            party_hint
+        } else {
+            classified.merchant
+        }
+    } else if !classified.merchant.is_empty() && !classified.merchant.starts_with("Bank Transfer") {
+        classified.merchant
+    } else {
+        "UPI Mandate".into()
+    };
+
+    Some(ParsedMandate {
+        event_kind,
+        umn,
+        merchant,
+        amount_paise,
+        due_date,
+        cadence_monthly: !lower.contains("one-time") && !lower.contains("once"),
+        occurred_at_ist: occurred_at_ist.to_string(),
+        source_app: source_app.to_string(),
+    })
+}
+
+fn mapping_matches_candidate(
+    m: &MerchantMapping,
+    vpa: &str,
+    phone_key: Option<&str>,
+    extracted_name: &str,
+    clean_body_lower: &str,
+) -> bool {
+    if !vpa.is_empty() && m.vpa_or_key.eq_ignore_ascii_case(vpa) {
+        return true;
+    }
+    if let Some(pk) = phone_key {
+        if m.vpa_or_key.eq_ignore_ascii_case(pk) {
+            return true;
+        }
+    }
+    if !extracted_name.is_empty() && m.vpa_or_key.eq_ignore_ascii_case(extracted_name) {
+        return true;
+    }
+    let name_key = if !extracted_name.is_empty() {
+        Some(format!("name:{}", extracted_name.to_ascii_lowercase()))
+    } else {
+        None
+    };
+    if let Some(ref nk) = name_key {
+        if m.vpa_or_key.eq_ignore_ascii_case(nk) {
+            return true;
+        }
+    }
+    for alias in &m.match_aliases {
+        let al = alias.trim();
+        if al.is_empty() {
+            continue;
+        }
+        if !vpa.is_empty() && al.eq_ignore_ascii_case(vpa) {
+            return true;
+        }
+        if let Some(pk) = phone_key {
+            if al.eq_ignore_ascii_case(pk) {
+                return true;
+            }
+        }
+        if !extracted_name.is_empty() && al.eq_ignore_ascii_case(extracted_name) {
+            return true;
+        }
+        if let Some(ref nk) = name_key {
+            if al.eq_ignore_ascii_case(nk) {
+                return true;
+            }
+        }
+        if al.len() >= 5 && clean_body_lower.contains(&al.to_ascii_lowercase()) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn parse_alert_or_mandate(
     raw_input: &str,
     mappings: &[MerchantMapping],
     now_ist: &str,
-) -> Result<ParsedAlert, GuardVerdict> {
+) -> Result<AlertParseOutcome, GuardVerdict> {
     let trimmed = raw_input.trim();
     let (notif_title, body_text, raw_text, source_app, ts_opt) = if trimmed.starts_with('{') {
         match serde_json::from_str::<ShortcutPayload>(trimmed) {
@@ -846,8 +1692,8 @@ pub fn parse_upi_or_sms_alert(
         (String::new(), String::new(), trimmed.to_string(), "UPI_ALERT".into(), None)
     };
 
-    // Infer title prefix from "Sender · body" when title wasn't separated
-    let effective_title = if !notif_title.is_empty() {
+    // Separate DLT sender prefix from SMS body without ever letting DLT headers pollute titles or idempotency keys
+    let raw_title = if !notif_title.is_empty() {
         notif_title
     } else if let Some((prefix, _)) = raw_text.split_once(" · ") {
         prefix.trim().to_string()
@@ -861,17 +1707,45 @@ pub fn parse_upi_or_sms_alert(
     } else {
         raw_text.clone()
     };
+    let normalized_sender = if is_dlt_header(&raw_title) {
+        normalize_dlt_sender(&raw_title)
+    } else {
+        raw_title.clone()
+    };
+    let sanitized_raw = if !normalized_sender.is_empty() && !effective_body.is_empty() {
+        if raw_title == effective_body {
+            effective_body.clone()
+        } else {
+            format!("{normalized_sender} · {effective_body}")
+        }
+    } else {
+        effective_body.clone()
+    };
 
     match run_privacy_noise_guard(&raw_text) {
         GuardVerdict::Allow => {}
         verdict => return Err(verdict),
     }
 
-    let is_sms_source = source_app.to_ascii_lowercase().contains("sms");
+    let is_sms_source = source_app.to_ascii_lowercase().contains("sms") || is_dlt_header(&raw_title);
+    let occurred_at_ist = if ts_opt.is_some() {
+        normalize_timestamp_ist(ts_opt.as_deref(), now_ist)
+    } else {
+        extract_body_date_ist(&effective_body).unwrap_or_else(|| now_ist.to_string())
+    };
+
+    // 1. Check UPI Mandate lifecycle events (Created / Pre-debit / Revoked / Paused) BEFORE balance debit parsing
+    if let Some(mandate) =
+        try_parse_mandate_notice(&effective_body, &sanitized_raw, &source_app, &occurred_at_ist)
+    {
+        return Ok(AlertParseOutcome::Mandate(mandate));
+    }
+
     if is_sms_source {
-        let lower = raw_text.to_ascii_lowercase();
+        let lower = effective_body.to_ascii_lowercase();
         let has_cue = [
             "a/c",
+            " ac ",
             "acct",
             "account",
             "upi",
@@ -883,11 +1757,18 @@ pub fn parse_upi_or_sms_alert(
             "available bal",
             "debited",
             "credited",
+            "has credit",
+            "credit for",
+            "has a debit",
             "spent",
             "withdrawn",
             "paid",
+            "sent rs",
+            "sent inr",
+            "sent ₹",
             "deposited",
             "refunded",
+            "reversal",
         ]
         .iter()
         .any(|k| lower.contains(k));
@@ -896,21 +1777,25 @@ pub fn parse_upi_or_sms_alert(
         }
     }
 
-    let amount_paise = parse_indian_amount_to_paise(&raw_text)
+    let amount_paise = parse_indian_amount_to_paise(&effective_body)
+        .or_else(|| parse_indian_amount_to_paise(&sanitized_raw))
         .ok_or(GuardVerdict::BlockNonTransaction("No valid ₹ amount detected"))?;
     if amount_paise <= 0 {
         return Err(GuardVerdict::BlockNonTransaction("Zero amount ignored"));
     }
 
-    let structured = extract_structured_narration(&raw_text);
-    let is_credit = structured.is_credit.unwrap_or_else(|| detect_credit(&raw_text));
-    let vpa = extract_vpa(&raw_text)
+    let structured = extract_structured_narration(&effective_body);
+    let is_credit = structured
+        .is_credit
+        .unwrap_or_else(|| detect_credit(&effective_body));
+    let vpa = extract_vpa(&effective_body)
         .or_else(|| (!structured.vpa.is_empty()).then(|| structured.vpa.clone()))
         .unwrap_or_default();
     let phone_key = extract_indian_phone_from_vpa(&vpa).map(|p| format!("phone:{p}"));
-    let reference_id = extract_utr_reference(&raw_text)
+    let reference_id = extract_utr_reference(&effective_body)
         .or_else(|| (!structured.utr.is_empty()).then(|| structured.utr.clone()))
         .unwrap_or_default();
+    let account_tail = extract_account_tail(&effective_body);
 
     let extracted_from_body = extract_merchant_phrase(&effective_body);
     let extracted_name = if !structured.counterparty.is_empty()
@@ -919,35 +1804,35 @@ pub fn parse_upi_or_sms_alert(
         normalize_title_case(&structured.counterparty)
     } else if !extracted_from_body.is_empty() {
         extracted_from_body
-    } else if !is_generic_notification_title(&effective_title)
-        && !is_placeholder_counterparty(&effective_title)
-        && !effective_title.contains('@')
-        && parse_indian_amount_to_paise(&effective_title).is_none()
+    } else if !is_generic_notification_title(&raw_title)
+        && !is_placeholder_counterparty(&raw_title)
+        && !raw_title.contains('@')
+        && parse_indian_amount_to_paise(&raw_title).is_none()
     {
-        clean_title_case(&effective_title)
+        clean_title_case(&raw_title)
     } else {
-        extract_merchant_phrase(&raw_text)
+        String::new()
     };
 
-    let mapping_hit = mappings
-        .iter()
-        .find(|m| {
-            (!vpa.is_empty() && m.vpa_or_key.eq_ignore_ascii_case(&vpa))
-                || (!extracted_name.is_empty()
-                    && m.vpa_or_key.eq_ignore_ascii_case(&extracted_name))
-        })
-        .or_else(|| {
-            phone_key.as_ref().and_then(|pk| {
-                mappings
-                    .iter()
-                    .find(|m| m.vpa_or_key.eq_ignore_ascii_case(pk))
-            })
-        });
+    let clean_body_lower = effective_body.to_ascii_lowercase();
+    let mapping_hit = mappings.iter().find(|m| {
+        mapping_matches_candidate(
+            m,
+            &vpa,
+            phone_key.as_deref(),
+            &extracted_name,
+            &clean_body_lower,
+        )
+    });
 
-    let (title, merchant, category, txn_kind, is_autopay, needs_review, confidence, brand_key) =
+    let (title, merchant, category, txn_kind, is_autopay, needs_review, confidence, brand_key, tag_note) =
         if let Some(m) = mapping_hit {
-            let kind = if is_credit { TxnKind::Income } else { m.txn_kind };
-            let brand = infer_category_and_brand(&m.display_title, &vpa, &raw_text, kind).1;
+            let kind = if is_credit && m.txn_kind == TxnKind::Expense {
+                TxnKind::Income
+            } else {
+                m.txn_kind
+            };
+            let brand = infer_category_and_brand(&m.display_title, &vpa, &sanitized_raw, kind).1;
             (
                 m.display_title.clone(),
                 m.display_title.clone(),
@@ -957,21 +1842,20 @@ pub fn parse_upi_or_sms_alert(
                 false,
                 Confidence::High,
                 brand,
+                m.vendor_tag.clone(),
             )
         } else {
             let classified = classify_indian_transaction(
-                &raw_text,
+                &sanitized_raw,
                 &extracted_name,
                 &vpa,
                 "",
                 is_credit,
                 None,
             );
-            let is_cryptic_vpa = !vpa.is_empty()
-                && (extracted_name.is_empty()
-                    || classified.needs_review
-                    || vpa.starts_with("paytmqr"));
-            let review = classified.needs_review || is_cryptic_vpa || extracted_name.is_empty();
+            let is_cryptic_vpa =
+                !vpa.is_empty() && (classified.needs_review || vpa.starts_with("paytmqr"));
+            let review = classified.needs_review || is_cryptic_vpa;
             let final_title = if classified.title.is_empty() && !vpa.is_empty() {
                 vpa.clone()
             } else {
@@ -986,41 +1870,53 @@ pub fn parse_upi_or_sms_alert(
             };
             (
                 final_title.clone(),
-                if classified.merchant.is_empty() { final_title } else { classified.merchant },
+                if classified.merchant.is_empty() {
+                    final_title
+                } else {
+                    classified.merchant
+                },
                 classified.category,
                 classified.txn_kind,
                 classified.is_autopay,
                 review,
                 conf,
                 classified.brand_key,
+                None,
             )
         };
 
-    let occurred_at_ist = normalize_timestamp_ist(ts_opt.as_deref(), now_ist);
-
-    // Strip raw SMS/OTP text: keep only scrubbed note summary, never persist verbatim raw SMS
-    let scrubbed_note = if !reference_id.is_empty() {
-        format!("{source_app} · Ref {reference_id}")
+    // Strip raw SMS/OTP text: keep only scrubbed summary + optional vendor tag + account tail
+    let mut note_parts = vec![source_app.clone()];
+    if let Some(tag) = tag_note.filter(|t| !t.trim().is_empty()) {
+        note_parts.push(tag);
+    }
+    if !account_tail.is_empty() {
+        note_parts.push(format!("A/C *{account_tail}"));
+    }
+    if !reference_id.is_empty() {
+        note_parts.push(format!("Ref {reference_id}"));
     } else if !vpa.is_empty() {
-        format!("{source_app} · {vpa}")
+        note_parts.push(vpa.clone());
     } else {
-        format!("{source_app} · scrubbed on-device")
-    };
+        note_parts.push("scrubbed on-device".into());
+    }
+    let scrubbed_note = note_parts.join(" · ");
 
     let idem_seed = if !reference_id.is_empty() {
         format!("utr:{reference_id}:{amount_paise}:{}", txn_kind.as_str())
     } else {
-        let day_bucket = occurred_at_ist.get(..16).unwrap_or(&occurred_at_ist);
+        let day_bucket = occurred_at_ist.get(..10).unwrap_or(&occurred_at_ist);
+        let tail_key = if account_tail.is_empty() { &normalized_sender } else { &account_tail };
         format!(
             "alert:{}:{amount_paise}:{}:{day_bucket}:{}",
-            merchant.to_ascii_lowercase(),
+            tail_key.to_ascii_lowercase(),
             vpa,
-            raw_text.trim()
+            effective_body.trim()
         )
     };
     let idempotency_key = sha256_hex(&idem_seed);
 
-    Ok(ParsedAlert {
+    Ok(AlertParseOutcome::Transaction(ParsedAlert {
         title,
         merchant,
         vpa,
@@ -1036,7 +1932,21 @@ pub fn parse_upi_or_sms_alert(
         occurred_at_ist,
         notes: scrubbed_note,
         brand_key,
-    })
+        account_tail,
+    }))
+}
+
+pub fn parse_upi_or_sms_alert(
+    raw_input: &str,
+    mappings: &[MerchantMapping],
+    now_ist: &str,
+) -> Result<ParsedAlert, GuardVerdict> {
+    match parse_alert_or_mandate(raw_input, mappings, now_ist)? {
+        AlertParseOutcome::Transaction(parsed) => Ok(parsed),
+        AlertParseOutcome::Mandate(_) => Err(GuardVerdict::BlockNonTransaction(
+            "UPI mandate lifecycle notice tracked in reminders",
+        )),
+    }
 }
 
 pub fn parsed_alert_to_transaction(parsed: ParsedAlert, source: TxnSource, seq: usize) -> Transaction {
@@ -1413,6 +2323,7 @@ pub fn parse_csv_statement(
             occurred_at_ist,
             notes: note,
             brand_key: classified.brand_key,
+            account_tail: String::new(),
         });
     }
 
@@ -1779,6 +2690,7 @@ pub fn parse_bank_statement_text(
             occurred_at_ist: date_ist,
             notes: note,
             brand_key: classified.brand_key,
+            account_tail: String::new(),
         });
     }
 

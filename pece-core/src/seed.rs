@@ -317,6 +317,8 @@ pub fn default_seed_state() -> CopilotState {
             txn_kind: TxnKind::Expense,
             is_autopay: true,
             updated_at: DEFAULT_NOW_IST.into(),
+            vendor_tag: Some("Bills".into()),
+            match_aliases: Vec::new(),
         },
         MerchantMapping {
             vpa_or_key: "iccl.zerodha@hdfcbank".into(),
@@ -325,6 +327,8 @@ pub fn default_seed_state() -> CopilotState {
             txn_kind: TxnKind::Investment,
             is_autopay: true,
             updated_at: DEFAULT_NOW_IST.into(),
+            vendor_tag: Some("Investment".into()),
+            match_aliases: Vec::new(),
         },
         MerchantMapping {
             vpa_or_key: "swiggy@axisbank".into(),
@@ -333,6 +337,8 @@ pub fn default_seed_state() -> CopilotState {
             txn_kind: TxnKind::Expense,
             is_autopay: false,
             updated_at: DEFAULT_NOW_IST.into(),
+            vendor_tag: Some("Chai & Food".into()),
+            match_aliases: Vec::new(),
         },
         MerchantMapping {
             vpa_or_key: "jiofiber@sbi".into(),
@@ -341,6 +347,8 @@ pub fn default_seed_state() -> CopilotState {
             txn_kind: TxnKind::Expense,
             is_autopay: true,
             updated_at: DEFAULT_NOW_IST.into(),
+            vendor_tag: Some("Bills".into()),
+            match_aliases: Vec::new(),
         },
     ];
 
@@ -402,6 +410,7 @@ pub fn default_seed_state() -> CopilotState {
             cadence: Cadence::Monthly,
             status: ReminderStatus::Verified,
             created_by_agent: true,
+            mandate_umn: None,
         },
         Reminder {
             id: "rem_netflix".into(),
@@ -412,6 +421,7 @@ pub fn default_seed_state() -> CopilotState {
             cadence: Cadence::Monthly,
             status: ReminderStatus::Scheduled,
             created_by_agent: false,
+            mandate_umn: None,
         },
         Reminder {
             id: "rem_youtube".into(),
@@ -422,6 +432,7 @@ pub fn default_seed_state() -> CopilotState {
             cadence: Cadence::Monthly,
             status: ReminderStatus::Verified,
             created_by_agent: true,
+            mandate_umn: None,
         },
         Reminder {
             id: "rem_spotify".into(),
@@ -432,6 +443,7 @@ pub fn default_seed_state() -> CopilotState {
             cadence: Cadence::Monthly,
             status: ReminderStatus::Verified,
             created_by_agent: true,
+            mandate_umn: None,
         },
     ];
 

@@ -166,7 +166,7 @@ class PeceNotificationListenerService : NotificationListenerService() {
         )
 
         private val AMOUNT_PATTERN = Regex(
-            """(?:(?:rs\.?|inr|₹)[\s\u00A0]*([0-9]+(?:,[0-9]+)*(?:\.[0-9]{1,2})?))|(?:([0-9]+(?:,[0-9]+)*(?:\.[0-9]{1,2})?)[\s\u00A0]*(?:rs\.?|inr|₹))""",
+            """(?:(?:rs\.?|inr|₹)[\s\u00A0]*([0-9]+(?:,[0-9]+)*(?:\.[0-9]{1,2})?))|(?:([0-9]+(?:,[0-9]+)*(?:\.[0-9]{1,2})?)[\s\u00A0]*(?:rs\.?|inr|₹))|(?:(?:debited|credited)\s+(?:by|with|for)\s+([0-9]+(?:,[0-9]+)*(?:\.[0-9]{1,2})?))""",
             RegexOption.IGNORE_CASE
         )
 
@@ -176,7 +176,17 @@ class PeceNotificationListenerService : NotificationListenerService() {
         )
 
         private val BANK_SMS_STRONG_CUE_PATTERN = Regex(
-            """(?:a/c|acct|\bx+\d{3,6}\b|upi|utr|neft|imps|rtgs|avl\s*bal|available\s*bal|debited|credited|withdrawn|spent\s+(?:rs|inr|₹)|paid\s+(?:rs|inr|₹|to))""",
+            """(?:a/c|\bac\b|acct|\bx+\d{3,6}\b|upi|utr|neft|imps|rtgs|avl\s*bal|available\s*bal|debited|credited|withdrawn|sent\s+(?:rs|inr|₹)|spent\s+(?:rs|inr|₹)|paid\s+(?:rs|inr|₹|to)|mandate|umn\s*:)""",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val MANDATE_LIFECYCLE_CUE_PATTERN = Regex(
+            """(?:upi[\s-]*mandate|\be-?mandate\b|\bautopay\b|\bumn\s*:|\bmandate\b).*(?:will\s+be\s+debited|created|modified|revoked|cancelled|canceled|paused|debited|executed|pre-?debit)""",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val GENUINE_CASHBACK_CREDIT_PATTERN = Regex(
+            """\bcashback\b.*\b(?:credited|deposited|received)\b|\b(?:credited|deposited)\b.*\bcashback\b""",
             RegexOption.IGNORE_CASE
         )
 
@@ -186,7 +196,12 @@ class PeceNotificationListenerService : NotificationListenerService() {
         )
 
         private val IGNORE_PATTERN = Regex(
-            """\b(otp|one[\s-]*time[\s-]*password|verification[\s-]*code|do[\s-]+not[\s-]+share|mpin|cvv|has\s+requested|requesting|collect\s+request|pre[\s-]*approved|loan|apply\s+now|grab|claim\s+now|credit\s+limit|disbursal|instant\s+cash|wallet\s+bonus|cashback|offer|win|reward|congratulations|kyc\s+update|verify\s+now|declined|failed|unsuccessful|insufficient|due\s+on|reminder)\b""",
+            """\b(otp|one[\s-]*time[\s-]*password|verification[\s-]*code|do[\s-]+not[\s-]+share|mpin|cvv|has\s+requested|requesting|collect\s+request|pre[\s-]*approved|loan|apply\s+now|grab|claim\s+now|credit\s+limit|disbursal|instant\s+cash|wallet\s+bonus|offer|win|reward|congratulations|kyc\s+update|verify\s+now|declined|failed|unsuccessful|insufficient)\b""",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val NON_MANDATE_DUE_PATTERN = Regex(
+            """\b(due\s+on|due\s+reminder|reminder)\b""",
             RegexOption.IGNORE_CASE
         )
 
@@ -200,13 +215,42 @@ class PeceNotificationListenerService : NotificationListenerService() {
             RegexOption.IGNORE_CASE
         )
 
-        private val PERSONAL_PHONE_SENDER_PATTERN = Regex("""^\+?\d{8,15}$""")
+        private val PERSONAL_PHONE_SENDER_PATTERN = Regex("""^\+?\d{5,15}$""")
+        private val DLT_HEADER_STRIP_PREFIX = Regex("""^[A-Z]{2}-""", RegexOption.IGNORE_CASE)
+        private val DLT_HEADER_STRIP_SUFFIX = Regex("""-(T|S|G|P)$""", RegexOption.IGNORE_CASE)
+
+        internal fun normalizeDltSender(sender: String): String {
+            var s = sender.trim().uppercase(Locale.US)
+            if (s.isEmpty()) return s
+            s = DLT_HEADER_STRIP_PREFIX.replace(s, "")
+            s = DLT_HEADER_STRIP_SUFFIX.replace(s, "")
+            return s.trim()
+        }
+
+        internal fun isPromotionalDltSender(sender: String): Boolean {
+            val clean = sender.trim()
+            if (clean.isEmpty()) return false
+            if (PERSONAL_PHONE_SENDER_PATTERN.matches(clean)) return true
+            return clean.uppercase(Locale.US).endsWith("-P")
+        }
 
         internal fun hasSpamOrNoise(combined: String): Boolean {
             if (URL_SPAM_PATTERN.containsMatchIn(combined) || IGNORE_PATTERN.containsMatchIn(combined)) {
                 return true
             }
-            if (PURE_BALANCE_PATTERN.containsMatchIn(combined) && !ACTION_VERB_PATTERN.containsMatchIn(combined)) {
+            val isMandateLifecycle = MANDATE_LIFECYCLE_CUE_PATTERN.containsMatchIn(combined)
+            if (!isMandateLifecycle && NON_MANDATE_DUE_PATTERN.containsMatchIn(combined)) {
+                return true
+            }
+            if (!isMandateLifecycle && Regex("""\bcashback\b""", RegexOption.IGNORE_CASE).containsMatchIn(combined)
+                && !GENUINE_CASHBACK_CREDIT_PATTERN.containsMatchIn(combined)
+            ) {
+                return true
+            }
+            if (!isMandateLifecycle
+                && PURE_BALANCE_PATTERN.containsMatchIn(combined)
+                && !ACTION_VERB_PATTERN.containsMatchIn(combined)
+            ) {
                 return true
             }
             return false
@@ -214,6 +258,9 @@ class PeceNotificationListenerService : NotificationListenerService() {
 
         internal fun isAuthenticTransactionAlert(combined: String, requireBankCue: Boolean): Boolean {
             if (hasSpamOrNoise(combined)) return false
+            if (MANDATE_LIFECYCLE_CUE_PATTERN.containsMatchIn(combined)) {
+                return AMOUNT_PATTERN.containsMatchIn(combined) || Regex("""\bumn\s*:""", RegexOption.IGNORE_CASE).containsMatchIn(combined)
+            }
             if (!AMOUNT_PATTERN.containsMatchIn(combined)) return false
             if (requireBankCue && !BANK_KEYWORD_PATTERN.containsMatchIn(combined)) return false
             return true
@@ -223,11 +270,14 @@ class PeceNotificationListenerService : NotificationListenerService() {
             val cleanSender = sender.trim()
             val cleanBody = body.trim()
             if (cleanBody.isEmpty()) return false
-            // Reject personal 10-digit/international phone numbers and DLT -P promo headers
-            if (PERSONAL_PHONE_SENDER_PATTERN.matches(cleanSender)) return false
-            if (cleanSender.uppercase(Locale.US).endsWith("-P")) return false
-            val combined = "$cleanSender · $cleanBody"
+            // Reject personal 10-digit/international phone numbers, numeric promo shortcodes, and DLT -P promo headers
+            if (isPromotionalDltSender(cleanSender)) return false
+            val normalizedSender = normalizeDltSender(cleanSender)
+            val combined = if (normalizedSender.isNotEmpty()) "$normalizedSender · $cleanBody" else cleanBody
             if (hasSpamOrNoise(combined)) return false
+            if (MANDATE_LIFECYCLE_CUE_PATTERN.containsMatchIn(cleanBody)) {
+                return AMOUNT_PATTERN.containsMatchIn(cleanBody) || Regex("""\bumn\s*:""", RegexOption.IGNORE_CASE).containsMatchIn(cleanBody)
+            }
             if (!AMOUNT_PATTERN.containsMatchIn(cleanBody)) return false
             return BANK_SMS_STRONG_CUE_PATTERN.containsMatchIn(cleanBody)
         }
@@ -269,7 +319,13 @@ class PeceNotificationListenerService : NotificationListenerService() {
         body: String,
         msgTimeMs: Long
     ): Boolean {
-        val cleanTitle = title.trim()
+        val rawTitle = title.trim()
+        val cleanTitle = if (isSmsApp) {
+            if (isPromotionalDltSender(rawTitle)) return false
+            normalizeDltSender(rawTitle)
+        } else {
+            rawTitle
+        }
         val cleanBody = body.trim()
         val combined = listOf(cleanTitle, cleanBody)
             .filter { it.isNotEmpty() }
@@ -280,7 +336,7 @@ class PeceNotificationListenerService : NotificationListenerService() {
         // Strict local 3-layer privacy & anti-loan/spam guard before storage
         if (!isAuthenticTransactionAlert(combined, isSmsApp)) return false
 
-        val dedupeKey = sha256Short("$pkg|$msgTimeMs|$cleanTitle|$cleanBody")
+        val dedupeKey = sha256Short("$pkg|${msgTimeMs / 60000L}|$cleanTitle|$cleanBody")
         val payload = JSONObject()
             .put("alertId", dedupeKey)
             .put("title", cleanTitle)

@@ -218,7 +218,7 @@ fn sync_wallet_view(state: &CopilotState) {
     if let Some(pill) = q("#wallet-inbox-pill") {
         if review_count > 0 {
             let _ = pill.remove_attribute("hidden");
-            pill.set_text_content(Some(&format!("{review_count} needs review")));
+            pill.set_text_content(Some(&format!("{review_count} to identify")));
         } else {
             let _ = pill.set_attribute("hidden", "");
         }
@@ -369,10 +369,15 @@ pub fn sync_profile_hub(state: &CopilotState) {
         let mut html = String::new();
         html.push_str(r#"<p class="hub-section-title">Scheduled Bill Reminders</p>"#);
         for r in &state.reminders {
+            if r.status == ReminderStatus::Cancelled {
+                continue;
+            }
             let (pill_cls, pill_lbl) = match r.status {
                 ReminderStatus::Paid => ("hub-pill hub-pill--paid", "Paid"),
                 ReminderStatus::Verified => ("hub-pill", "Verified"),
                 ReminderStatus::Scheduled => ("hub-pill", "Scheduled"),
+                ReminderStatus::Paused => ("hub-pill", "Paused"),
+                ReminderStatus::Cancelled => ("hub-pill", "Cancelled"),
             };
             html.push_str(&format!(
                 r#"<div class="hub-card"><div><p class="hub-card__title">{}</p><p class="hub-card__meta">{} · Due {}</p></div><button class="{pill_cls} pressable" type="button" data-reminder-toggle="{}">{pill_lbl}</button></div>"#,

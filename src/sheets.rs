@@ -648,6 +648,81 @@ fn render_autotrack_sheet(info_opt: Option<NativePlatformInfo>) {
 
 /* ─────────────────────────── 5. Inbox, Alerts, Detail, Approval ─────────────────────────── */
 
+const VENDOR_CHIP_PRESETS: &[(&str, &str)] = &[
+    ("Groceries", "Groceries"),
+    ("Snacks & Toffees", "Snacks & Toffees"),
+    ("Chai & Food", "Chai & Food"),
+    ("Dairy & Milk", "Dairy & Milk"),
+    ("Medical", "Medical"),
+    ("Travel & Fuel", "Travel & Fuel"),
+    ("Shopping", "Shopping"),
+    ("Bills", "Bills"),
+    ("Investment", "Investment"),
+    ("Friend / Family", "Friend / Family"),
+    ("Rent", "Rent"),
+    ("Other", "Other"),
+];
+
+fn vendor_chip_to_cat_kind(chip: &str, current_kind: TxnKind) -> (Category, TxnKind) {
+    match chip.trim() {
+        "Groceries" | "Snacks & Toffees" | "Chai & Food" | "Dairy & Milk" => {
+            (Category::Food, TxnKind::Expense)
+        }
+        "Medical" => (Category::Health, TxnKind::Expense),
+        "Travel & Fuel" => (Category::Travel, TxnKind::Expense),
+        "Shopping" => (Category::Shopping, if current_kind == TxnKind::Income { TxnKind::Income } else { TxnKind::Expense }),
+        "Bills" | "Rent" => (Category::Bills, TxnKind::Expense),
+        "Investment" => (Category::Investment, TxnKind::Investment),
+        "Friend / Family" => (
+            if current_kind == TxnKind::Income {
+                Category::Salary
+            } else {
+                Category::Transfer
+            },
+            if current_kind == TxnKind::Income {
+                TxnKind::Income
+            } else {
+                TxnKind::Expense
+            },
+        ),
+        _ => (
+            Category::from_lossy(chip),
+            if current_kind == TxnKind::Income {
+                TxnKind::Income
+            } else {
+                TxnKind::Expense
+            },
+        ),
+    }
+}
+
+fn default_chip_for_txn(cat: Category, existing_tag: Option<&str>) -> &'static str {
+    if let Some(tag) = existing_tag {
+        for (val, _) in VENDOR_CHIP_PRESETS {
+            if tag.eq_ignore_ascii_case(val) {
+                return val;
+            }
+        }
+    }
+    match cat {
+        Category::Food => "Chai & Food",
+        Category::Health => "Medical",
+        Category::Travel => "Travel & Fuel",
+        Category::Shopping => "Shopping",
+        Category::Bills => "Bills",
+        Category::Investment => "Investment",
+        Category::Transfer | Category::Salary => "Friend / Family",
+        Category::Entertainment | Category::Other => "Other",
+    }
+}
+
+fn checkbox_checked(sel: &str) -> bool {
+    q(sel)
+        .and_then(|e| e.dyn_into::<HtmlInputElement>().ok())
+        .map(|i| i.checked())
+        .unwrap_or(true)
+}
+
 pub fn open_inbox_sheet() {
     let html = store::with_state(|state| {
         let items = state.needs_review_items();
@@ -666,16 +741,9 @@ pub fn open_inbox_sheet() {
             let cat_input_id = format!("inbox-cat-{id}");
             let cat_pills = render_pill_strip(
                 &cat_input_id,
-                &[
-                    ("Food", "Food"),
-                    ("Travel", "Travel"),
-                    ("Shopping", "Shopping"),
-                    ("Bills", "Bills"),
-                    ("Entertainment", "Entertainment"),
-                    ("Other", "Other"),
-                ],
-                "Food",
-                true,
+                VENDOR_CHIP_PRESETS,
+                default_chip_for_txn(t.category, None),
+                false,
             );
             out.push_str(&format!(
                 r#"
@@ -687,8 +755,15 @@ pub fn open_inbox_sheet() {
                     </div>
                     <span class="sheet-item-amt">{amt}</span>
                   </div>
-                  <input class="sheet-input" id="inbox-name-{id}" type="text" placeholder="Merchant name (e.g. Chai Point)" value="">
-                  {cat_pills}
+                  <label class="sheet-label">Who is this?
+                    <input class="sheet-input" id="inbox-name-{id}" type="text" placeholder="Shop or person name (e.g. Raju Kirana)" value="">
+                  </label>
+                  <div class="sheet-label">Type{cat_pills}</div>
+                  <input class="sheet-input" id="inbox-tag-{id}" type="text" placeholder="Optional note or tag (e.g. groceries, daily chai)" value="">
+                  <label class="sheet-toggle-row">
+                    <input class="sheet-toggle-input" id="inbox-remember-{id}" type="checkbox" checked>
+                    <span>Remember for all past &amp; future payments</span>
+                  </label>
                   <button class="sheet-btn-primary pressable" type="button" data-resolve-inbox="{id}">Save &amp; Remember</button>
                 </div>
                 "#,
@@ -698,8 +773,8 @@ pub fn open_inbox_sheet() {
         out
     });
     show_sheet(
-        "Pending Merchants",
-        "Name a UPI ID once — future alerts auto-label",
+        "Identify Vendors",
+        "Teach Pece once — all past & future alerts auto-label",
         &html,
     );
 }
@@ -738,10 +813,15 @@ pub fn open_alerts_sheet() {
 
         out.push_str(r#"<span class="sheet-label" style="margin-top:2px;">Upcoming Bills</span>"#);
         for r in &state.reminders {
+            if r.status == ReminderStatus::Cancelled {
+                continue;
+            }
             let status = match r.status {
                 ReminderStatus::Paid => "Paid",
                 ReminderStatus::Verified => "Verified",
                 ReminderStatus::Scheduled => "Scheduled",
+                ReminderStatus::Paused => "Paused",
+                ReminderStatus::Cancelled => "Cancelled",
             };
             out.push_str(&format!(
                 r#"<div class="sheet-item-card"><div class="sheet-item-top"><div><p class="sheet-item-title">{}</p><p class="bottom-sheet__subtitle">Due {} · {status}</p></div><span class="sheet-item-amt">{}</span></div></div>"#,
@@ -780,22 +860,21 @@ pub fn open_txn_detail_sheet(txn_id: &str) {
             )
         };
 
+        let existing_tag = state
+            .merchant_mappings
+            .iter()
+            .find(|m| {
+                (!t.vpa.is_empty() && m.vpa_or_key.eq_ignore_ascii_case(&t.vpa))
+                    || m.display_title.eq_ignore_ascii_case(&t.merchant)
+            })
+            .and_then(|m| m.vendor_tag.as_deref());
         let cat_pills = render_pill_strip(
             "detail-cat-value",
-            &[
-                ("Food", "Food"),
-                ("Travel", "Travel"),
-                ("Shopping", "Shopping"),
-                ("Entertainment", "Entertainment"),
-                ("Bills", "Bills"),
-                ("Other", "Other"),
-                ("Salary", "Salary"),
-                ("Investment", "Investment"),
-                ("Transfer", "Transfer"),
-            ],
-            t.category.as_str(),
-            true,
+            VENDOR_CHIP_PRESETS,
+            default_chip_for_txn(t.category, existing_tag),
+            false,
         );
+        let tag_val = escape_html(existing_tag.unwrap_or(""));
 
         let flag_btn = if t.is_duplicate_flag || t.is_anomaly_flag {
             format!(r#"<button class="sheet-btn-crimson pressable" type="button" data-dismiss-flag="{id}">Clear Flag</button>"#)
@@ -814,11 +893,18 @@ pub fn open_txn_detail_sheet(txn_id: &str) {
               <div class="approval-kv"><span>Notes</span><span>{}</span></div>
             </div>
             <div class="sheet-form">
-              <label class="sheet-label">Display Name
-                <input class="sheet-input" id="detail-title-input" type="text" value="{title}">
+              <label class="sheet-label">Who is this?
+                <input class="sheet-input" id="detail-title-input" type="text" value="{title}" placeholder="Shop or person name">
               </label>
               <div class="sheet-label">Category{cat_pills}</div>
-              <button class="sheet-btn-primary pressable" type="button" data-save-detail="{id}">Save Changes</button>
+              <label class="sheet-label">Optional Note / Tag
+                <input class="sheet-input" id="detail-tag-input" type="text" value="{tag_val}" placeholder="e.g. groceries, toffees, daily chai">
+              </label>
+              <label class="sheet-toggle-row">
+                <input class="sheet-toggle-input" id="detail-remember-toggle" type="checkbox" checked>
+                <span>Remember for all past &amp; future payments</span>
+              </label>
+              <button class="sheet-btn-primary pressable" type="button" data-save-detail="{id}">Save &amp; Remember</button>
               {flag_btn}
             </div>
             "#,
@@ -828,7 +914,7 @@ pub fn open_txn_detail_sheet(txn_id: &str) {
     });
 
     if let Some(html) = html_opt {
-        show_sheet("Transaction", "Edit label or category", &html);
+        show_sheet("Identify Vendor", "Edit vendor, tag or remember rule", &html);
     }
 }
 
@@ -1079,15 +1165,39 @@ pub fn wire_modals() {
             if let Some(txn_id) = btn.get_attribute("data-resolve-inbox") {
                 haptic_impact("medium");
                 let title = val_input(&format!("#inbox-name-{txn_id}"));
-                let cat_str = val_input(&format!("#inbox-cat-{txn_id}"));
+                let chip_str = val_input(&format!("#inbox-cat-{txn_id}"));
+                let tag_input = val_input(&format!("#inbox-tag-{txn_id}"));
+                let remember_all = checkbox_checked(&format!("#inbox-remember-{txn_id}"));
                 let final_title = title.trim().to_string();
                 if final_title.is_empty() {
-                    toast("Enter the merchant or person name first.");
+                    toast("Enter who this vendor or person is first.");
                     return;
                 }
-                let cat = Category::from_lossy(&cat_str);
+                let current_kind = store::with_state(|s| {
+                    s.transactions
+                        .iter()
+                        .find(|t| t.id == txn_id)
+                        .map(|t| t.txn_kind)
+                        .unwrap_or(TxnKind::Expense)
+                });
+                let (cat, kind) = vendor_chip_to_cat_kind(&chip_str, current_kind);
+                let effective_tag = if !tag_input.trim().is_empty() {
+                    Some(tag_input.trim().to_string())
+                } else if !chip_str.trim().is_empty() {
+                    Some(chip_str.trim().to_string())
+                } else {
+                    None
+                };
                 let updated = store::mutate_state(|s| {
-                    s.resolve_inbox_item(&txn_id, &final_title, cat, TxnKind::Expense, false)
+                    s.resolve_vendor_with_options(
+                        &txn_id,
+                        &final_title,
+                        cat,
+                        kind,
+                        effective_tag.as_deref(),
+                        false,
+                        remember_all,
+                    )
                 });
                 sync_all_views();
                 refresh_activity_filter();
@@ -1099,21 +1209,39 @@ pub fn wire_modals() {
             if let Some(txn_id) = btn.get_attribute("data-save-detail") {
                 haptic_impact("light");
                 let title = val_input("#detail-title-input");
-                let cat_str = val_input("#detail-cat-value");
-                let cat = Category::from_lossy(&cat_str);
-                let kind = match cat {
-                    Category::Salary => TxnKind::Income,
-                    Category::Investment => TxnKind::Investment,
-                    Category::Transfer => TxnKind::SelfTransfer,
-                    _ => TxnKind::Expense,
+                let chip_str = val_input("#detail-cat-value");
+                let tag_input = val_input("#detail-tag-input");
+                let remember_all = checkbox_checked("#detail-remember-toggle");
+                let current_kind = store::with_state(|s| {
+                    s.transactions
+                        .iter()
+                        .find(|t| t.id == txn_id)
+                        .map(|t| t.txn_kind)
+                        .unwrap_or(TxnKind::Expense)
+                });
+                let (cat, kind) = vendor_chip_to_cat_kind(&chip_str, current_kind);
+                let effective_tag = if !tag_input.trim().is_empty() {
+                    Some(tag_input.trim().to_string())
+                } else if !chip_str.trim().is_empty() {
+                    Some(chip_str.trim().to_string())
+                } else {
+                    None
                 };
-                let _ = store::mutate_state(|s| {
-                    s.resolve_inbox_item(&txn_id, &title, cat, kind, false)
+                let updated = store::mutate_state(|s| {
+                    s.resolve_vendor_with_options(
+                        &txn_id,
+                        &title,
+                        cat,
+                        kind,
+                        effective_tag.as_deref(),
+                        false,
+                        remember_all,
+                    )
                 });
                 sync_all_views();
                 refresh_activity_filter();
                 close_sheet();
-                toast("Updated transaction.");
+                toast(&format!("Updated transaction ({updated} matched)."));
                 return;
             }
 

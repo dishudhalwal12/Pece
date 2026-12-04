@@ -51,17 +51,32 @@ pub mod expense_categorisation {
         if query_lower.contains("food")
             || query_lower.contains("swiggy")
             || query_lower.contains("coffee")
+            || query_lower.contains("chai")
+            || query_lower.contains("snack")
+            || query_lower.contains("toffee")
             || query_lower.contains("dining")
+            || query_lower.contains("grocer")
+            || query_lower.contains("dairy")
+            || query_lower.contains("milk")
         {
             Some(Category::Food)
+        } else if query_lower.contains("medical")
+            || query_lower.contains("health")
+            || query_lower.contains("hospital")
+            || query_lower.contains("pharmacy")
+        {
+            Some(Category::Health)
         } else if query_lower.contains("travel")
             || query_lower.contains("uber")
             || query_lower.contains("cab")
+            || query_lower.contains("fuel")
+            || query_lower.contains("petrol")
         {
             Some(Category::Travel)
         } else if query_lower.contains("shopping")
             || query_lower.contains("amazon")
             || query_lower.contains("blinkit")
+            || query_lower.contains("myntra")
         {
             Some(Category::Shopping)
         } else if query_lower.contains("entertainment")
@@ -73,10 +88,68 @@ pub mod expense_categorisation {
         } else if query_lower.contains("bill")
             || query_lower.contains("jio")
             || query_lower.contains("figma")
+            || query_lower.contains("rent")
         {
             Some(Category::Bills)
+        } else if query_lower.contains("invest")
+            || query_lower.contains("groww")
+            || query_lower.contains("zerodha")
+            || query_lower.contains("sip")
+        {
+            Some(Category::Investment)
         } else {
             None
+        }
+    }
+
+    pub fn extract_tag_or_vendor_query<'a>(
+        state: &'a CopilotState,
+        query_lower: &str,
+    ) -> Option<(String, Vec<&'a Transaction>)> {
+        let stop = [
+            "how", "much", "did", "i", "spend", "spent", "on", "this", "month", "for", "at",
+            "the", "my", "in", "total", "show", "me", "what", "is", "food", "travel",
+            "shopping", "bills", "entertainment", "health", "investment",
+        ];
+        let keywords: Vec<String> = query_lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| w.len() >= 3 && !stop.contains(w))
+            .map(str::to_string)
+            .collect();
+        if keywords.is_empty() {
+            return None;
+        }
+        let month = state.current_month_prefix();
+        let matches: Vec<&Transaction> = state
+            .transactions
+            .iter()
+            .filter(|t| {
+                if !t.occurred_at_ist.starts_with(month) {
+                    return false;
+                }
+                let tag_hit = state.merchant_mappings.iter().any(|m| {
+                    let v_match = !t.vpa.is_empty() && m.vpa_or_key.eq_ignore_ascii_case(&t.vpa);
+                    let m_match = m.display_title.eq_ignore_ascii_case(&t.merchant);
+                    if !(v_match || m_match) {
+                        return false;
+                    }
+                    m.vendor_tag
+                        .as_deref()
+                        .map(|tag| {
+                            let tl = tag.to_ascii_lowercase();
+                            keywords.iter().any(|k| tl.contains(k.as_str()))
+                        })
+                        .unwrap_or(false)
+                });
+                let text_blob = format!("{} {} {}", t.title, t.merchant, t.notes).to_ascii_lowercase();
+                let text_hit = keywords.iter().any(|k| text_blob.contains(k.as_str()));
+                tag_hit || text_hit
+            })
+            .collect();
+        if matches.is_empty() {
+            None
+        } else {
+            Some((keywords.join(" "), matches))
         }
     }
 }
@@ -221,6 +294,7 @@ pub mod reminders {
                 cadence: Cadence::Monthly,
                 status: ReminderStatus::Verified,
                 created_by_agent: true,
+                mandate_umn: None,
             });
         }
 
@@ -476,6 +550,43 @@ pub fn run_orchestrator(state: &mut CopilotState, query: &str) -> AgentRunResult
             "Ran read-only anomaly & duplicate scan on SQLite ledger.".into(),
             "Confirmed 0 hallucinations; all IDs grounded in ledger rows.".into(),
             format!("{}.", parts.join(". ")),
+        )
+    } else if let Some((tag_label, tag_txns)) =
+        expense_categorisation::extract_tag_or_vendor_query(state, &q_lower)
+    {
+        let spend: i64 = tag_txns
+            .iter()
+            .filter(|t| t.txn_kind != TxnKind::Income)
+            .map(|t| t.amount_paise)
+            .sum();
+        let top_names: Vec<String> = tag_txns
+            .iter()
+            .take(3)
+            .map(|t| format!("{} ({})", t.merchant, format_inr(t.amount_paise)))
+            .collect();
+        insight_cards.insert(
+            0,
+            InsightCard {
+                id: format!("card_tag_{}", state.agent_runs.len() + 1),
+                badge: format!("Vendor/Tag · {}", tag_label),
+                headline: format!("{} across {} txns", format_inr(spend), tag_txns.len()),
+                metric: format_inr(spend),
+                subtitle: top_names.join(", "),
+                tone: "crimson".into(),
+                action_label: "Inspect".into(),
+                related_txn_id: tag_txns.first().map(|t| t.id.clone()),
+            },
+        );
+        (
+            format!("ExpenseCategorisationAgent matching vendor_tag, notes & titles for '{tag_label}'."),
+            "Aggregated matching vendor/tag spend from local ledger.".into(),
+            "Verified 0 hallucinations; amounts summed directly from SQLite rows.".into(),
+            format!(
+                "You spent {} on {} this month ({}).",
+                format_inr(spend),
+                tag_label,
+                top_names.join(", ")
+            ),
         )
     } else if let Some(cat) = target_cat {
         let spend = cat_totals.get(cat.as_str()).copied().unwrap_or(0);

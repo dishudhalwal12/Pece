@@ -1,11 +1,13 @@
 use crate::parser::{
-    extract_indian_phone_from_vpa, infer_category_and_brand, parse_statement_document,
-    parse_upi_or_sms_alert, parsed_alert_to_transaction, sha256_hex, GuardVerdict,
+    extract_indian_phone_from_vpa, extract_utr_reference, infer_category_and_brand, is_dlt_header,
+    is_placeholder_counterparty, parse_alert_or_mandate, parse_statement_document,
+    parsed_alert_to_transaction, sha256_hex, AlertParseOutcome, GuardVerdict, MandateEventKind,
+    ParsedMandate,
 };
 use crate::types::{
-    BudgetUsage, Category, CheckInSummary, Confidence, CopilotState, IngestOutcome,
+    BudgetUsage, Cadence, Category, CheckInSummary, Confidence, CopilotState, IngestOutcome,
     MerchantMapping, OutboxItem, OutboxStatus, PaymentAttempt, PaymentAttemptStatus,
-    PeriodWindow, Transaction, TxnKind, TxnSource,
+    PeriodWindow, Reminder, ReminderStatus, Transaction, TxnKind, TxnSource,
 };
 
 pub fn parse_ist_minutes(ts: &str) -> Option<i64> {
@@ -397,8 +399,107 @@ impl CopilotState {
         (amount_paise as f64) > (avg * 1.8) && amount_paise >= 150_000
     }
 
+    fn apply_mandate_lifecycle_event(&mut self, m: &ParsedMandate) -> IngestOutcome {
+        let umn_opt = (!m.umn.is_empty()).then(|| m.umn.clone());
+        let match_idx = self.reminders.iter().position(|r| {
+            let umn_match = umn_opt
+                .as_ref()
+                .zip(r.mandate_umn.as_ref())
+                .map(|(a, b)| !a.is_empty() && a.eq_ignore_ascii_case(b))
+                .unwrap_or(false);
+            let merch_match = !m.merchant.is_empty()
+                && m.merchant != "UPI Mandate"
+                && (r.merchant.eq_ignore_ascii_case(&m.merchant)
+                    || r.title.to_ascii_lowercase().contains(&m.merchant.to_ascii_lowercase()));
+            umn_match || merch_match
+        });
+
+        let msg = match m.event_kind {
+            MandateEventKind::CreatedOrModified | MandateEventKind::PreDebit => {
+                let title = if m.event_kind == MandateEventKind::PreDebit {
+                    format!("{} · Upcoming Autopay", m.merchant)
+                } else {
+                    format!("{} · UPI Mandate", m.merchant)
+                };
+                if let Some(idx) = match_idx {
+                    let r = &mut self.reminders[idx];
+                    if m.amount_paise > 0 {
+                        r.amount_paise = m.amount_paise;
+                    }
+                    r.due_date = m.due_date.clone();
+                    r.status = ReminderStatus::Verified;
+                    if let Some(ref umn) = umn_opt {
+                        r.mandate_umn = Some(umn.clone());
+                    }
+                    if r.merchant == "UPI Mandate" && !m.merchant.is_empty() {
+                        r.merchant = m.merchant.clone();
+                        r.title = title.clone();
+                    }
+                    format!(
+                        "Updated verified reminder for {} ({}).",
+                        r.merchant, r.due_date
+                    )
+                } else {
+                    let key_seed = umn_opt
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&m.merchant);
+                    let rem_id = format!("rem_mandate_{}", &sha256_hex(key_seed)[..10]);
+                    self.reminders.push(Reminder {
+                        id: rem_id,
+                        title: title.clone(),
+                        merchant: m.merchant.clone(),
+                        amount_paise: m.amount_paise,
+                        due_date: m.due_date.clone(),
+                        cadence: if m.cadence_monthly {
+                            Cadence::Monthly
+                        } else {
+                            Cadence::Once
+                        },
+                        status: ReminderStatus::Verified,
+                        created_by_agent: true,
+                        mandate_umn: umn_opt,
+                    });
+                    format!(
+                        "Tracked {} UPI Mandate (no balance deducted).",
+                        m.merchant
+                    )
+                }
+            }
+            MandateEventKind::RevokedOrCancelled => {
+                if let Some(idx) = match_idx {
+                    self.reminders[idx].status = ReminderStatus::Cancelled;
+                    format!("Cancelled UPI Mandate for {}.", self.reminders[idx].merchant)
+                } else {
+                    format!("Recorded UPI Mandate cancellation for {}.", m.merchant)
+                }
+            }
+            MandateEventKind::Paused => {
+                if let Some(idx) = match_idx {
+                    self.reminders[idx].status = ReminderStatus::Paused;
+                    format!("Paused UPI Mandate for {}.", self.reminders[idx].merchant)
+                } else {
+                    format!("Recorded UPI Mandate pause for {}.", m.merchant)
+                }
+            }
+        };
+
+        IngestOutcome {
+            accepted: 0,
+            blocked_otp: 0,
+            blocked_promo: 0,
+            deduplicated: 0,
+            patched_existing: usize::from(match_idx.is_some()),
+            flagged_duplicates: 0,
+            routed_to_inbox: 0,
+            isolated_investments: 0,
+            isolated_transfers: 0,
+            message: msg,
+        }
+    }
+
     pub fn ingest_or_patch_alert(&mut self, raw_input: &str, source: TxnSource) -> IngestOutcome {
-        match parse_upi_or_sms_alert(raw_input, &self.merchant_mappings, &self.reference_now_ist) {
+        match parse_alert_or_mandate(raw_input, &self.merchant_mappings, &self.reference_now_ist) {
             Err(GuardVerdict::BlockOtp(reason)) => {
                 self.privacy_stats.otps_blocked_count += 1;
                 IngestOutcome {
@@ -442,8 +543,10 @@ impl CopilotState {
                 message: format!("Ignored: {reason}."),
             },
             Err(GuardVerdict::Allow) => unreachable!("Allow cannot be returned as Err"),
-            Ok(parsed) => {
+            Ok(AlertParseOutcome::Mandate(mandate)) => self.apply_mandate_lifecycle_event(&mandate),
+            Ok(AlertParseOutcome::Transaction(parsed)) => {
                 let source_app = parsed.source_app.clone();
+                let cand_tail = parsed.account_tail.clone();
                 let kind = parsed.txn_kind;
                 let mut candidate =
                     parsed_alert_to_transaction(parsed, source, self.transactions.len() + 1);
@@ -459,6 +562,14 @@ impl CopilotState {
                     }
                     if ex.vpa.is_empty() && !candidate.vpa.is_empty() {
                         ex.vpa = candidate.vpa.clone();
+                    }
+                    if (ex.needs_review || is_generic_title(&ex.title)) && !candidate.needs_review {
+                        ex.title = candidate.title.clone();
+                        ex.merchant = candidate.merchant.clone();
+                        ex.category = candidate.category;
+                        ex.brand_key = candidate.brand_key.clone();
+                        ex.needs_review = false;
+                        ex.confidence = Confidence::High;
                     }
                     return IngestOutcome {
                         accepted: 0,
@@ -590,8 +701,7 @@ impl CopilotState {
                     }
                 }
 
-                // Check 3: Cross-source merge (e.g., GPay + Bank SMS within ±3m with exact amount
-                // where at least one alert lacks a distinct conflicting UTR).
+                // Check 3: Multi-source / Same-day Bank Mirror merge (UPI push ±5m OR Bank SMS mirror ±15m / same day + account tail).
                 if let Some(ex) = self.transactions.iter_mut().find(|ex| {
                     if ex.txn_kind != candidate.txn_kind || ex.amount_paise != candidate.amount_paise
                     {
@@ -602,12 +712,29 @@ impl CopilotState {
                     if !compatible_utr {
                         return false;
                     }
-                    let within_3m = match (cand_min, parse_ist_minutes(&ex.occurred_at_ist)) {
-                        (Some(cm), Some(em)) => (cm - em).abs() <= 3,
-                        _ => false,
+                    let diff_min = match (cand_min, parse_ist_minutes(&ex.occurred_at_ist)) {
+                        (Some(cm), Some(em)) => Some((cm - em).abs()),
+                        _ => None,
                     };
-                    within_3m
-                        && payees_match(&ex.vpa, &ex.merchant, &candidate.vpa, &candidate.merchant)
+                    let same_day = candidate.occurred_at_ist.get(..10)
+                        == ex.occurred_at_ist.get(..10);
+                    let ex_tail = extract_note_account_tail(&ex.notes);
+                    let same_tail = !cand_tail.is_empty()
+                        && ex_tail.map(|t| t == cand_tail).unwrap_or(false);
+                    let payee_hit =
+                        payees_match(&ex.vpa, &ex.merchant, &candidate.vpa, &candidate.merchant);
+                    let one_side_generic =
+                        is_generic_title(&ex.title) || is_generic_title(&candidate.title);
+
+                    if diff_min.map(|d| d <= 5).unwrap_or(false) && (payee_hit || one_side_generic) {
+                        return true;
+                    }
+                    if diff_min.map(|d| d <= 15).unwrap_or(same_day)
+                        && (payee_hit || (same_tail && same_day) || (one_side_generic && same_day))
+                    {
+                        return true;
+                    }
+                    false
                 }) {
                     if ex.utr.is_empty() && !candidate.utr.is_empty() {
                         ex.utr = candidate.utr.clone();
@@ -615,12 +742,13 @@ impl CopilotState {
                     if ex.vpa.is_empty() && !candidate.vpa.is_empty() {
                         ex.vpa = candidate.vpa.clone();
                     }
-                    if ex.needs_review && !candidate.needs_review {
+                    if (ex.needs_review || is_generic_title(&ex.title)) && !candidate.needs_review {
                         ex.title = candidate.title.clone();
                         ex.merchant = candidate.merchant.clone();
                         ex.category = candidate.category;
                         ex.brand_key = candidate.brand_key.clone();
                         ex.needs_review = false;
+                        ex.confidence = Confidence::High;
                     }
                     let channel = if source_app.is_empty() {
                         "bank alert".to_string()
@@ -643,6 +771,20 @@ impl CopilotState {
                         isolated_transfers: 0,
                         message: format!("Merged bank alert into '{merged_title}' (no duplicate)."),
                     };
+                }
+
+                // Mark matching active mandate reminder Paid when autopay executes
+                if candidate.is_autopay {
+                    if let Some(rem) = self.reminders.iter_mut().find(|r| {
+                        r.status != ReminderStatus::Cancelled
+                            && (r.merchant.eq_ignore_ascii_case(&candidate.merchant)
+                                || candidate
+                                    .title
+                                    .to_ascii_lowercase()
+                                    .contains(&r.merchant.to_ascii_lowercase()))
+                    }) {
+                        rem.status = ReminderStatus::Paid;
+                    }
                 }
 
                 // Check 4: Resolve cross-handle phone VPA from earlier transactions if still unknown,
@@ -962,9 +1104,15 @@ impl CopilotState {
         category: Category,
         txn_kind: TxnKind,
         is_autopay: bool,
+        vendor_tag: Option<&str>,
+        aliases: &[String],
     ) {
         let clean_key = key.trim().to_ascii_lowercase();
         let clean_title = display_title.trim();
+        let clean_tag = vendor_tag
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         if clean_key.is_empty() || clean_title.is_empty() {
             return;
         }
@@ -978,7 +1126,26 @@ impl CopilotState {
             existing.txn_kind = txn_kind;
             existing.is_autopay = is_autopay;
             existing.updated_at = self.reference_now_ist.clone();
+            if clean_tag.is_some() {
+                existing.vendor_tag = clean_tag;
+            }
+            for al in aliases {
+                let trimmed = al.trim().to_ascii_lowercase();
+                if !trimmed.is_empty()
+                    && !existing
+                        .match_aliases
+                        .iter()
+                        .any(|e| e.eq_ignore_ascii_case(&trimmed))
+                {
+                    existing.match_aliases.push(trimmed);
+                }
+            }
         } else {
+            let deduped_aliases: Vec<String> = aliases
+                .iter()
+                .map(|a| a.trim().to_ascii_lowercase())
+                .filter(|a| !a.is_empty())
+                .collect();
             self.merchant_mappings.push(MerchantMapping {
                 vpa_or_key: clean_key,
                 display_title: clean_title.to_string(),
@@ -986,6 +1153,8 @@ impl CopilotState {
                 txn_kind,
                 is_autopay,
                 updated_at: self.reference_now_ist.clone(),
+                vendor_tag: clean_tag,
+                match_aliases: deduped_aliases,
             });
         }
     }
@@ -998,6 +1167,27 @@ impl CopilotState {
         txn_kind: TxnKind,
         is_autopay: bool,
     ) {
+        self.remember_vendor_rule(
+            vpa_or_key,
+            display_title,
+            category,
+            txn_kind,
+            None,
+            is_autopay,
+            &[],
+        );
+    }
+
+    pub fn remember_vendor_rule(
+        &mut self,
+        vpa_or_key: &str,
+        display_title: &str,
+        category: Category,
+        txn_kind: TxnKind,
+        vendor_tag: Option<&str>,
+        is_autopay: bool,
+        aliases: &[String],
+    ) {
         let clean_title = display_title.trim();
         if clean_title.is_empty()
             || clean_title.contains('@')
@@ -1006,7 +1196,15 @@ impl CopilotState {
         {
             return;
         }
-        self.upsert_mapping_key(vpa_or_key, clean_title, category, txn_kind, is_autopay);
+        self.upsert_mapping_key(
+            vpa_or_key,
+            clean_title,
+            category,
+            txn_kind,
+            is_autopay,
+            vendor_tag,
+            aliases,
+        );
         if let Some(phone) = extract_indian_phone_from_vpa(vpa_or_key) {
             self.upsert_mapping_key(
                 &format!("phone:{phone}"),
@@ -1014,11 +1212,15 @@ impl CopilotState {
                 category,
                 txn_kind,
                 is_autopay,
+                vendor_tag,
+                aliases,
             );
         }
     }
 
-    /// Repairs legacy on-device alert rows where older parser bugs stored "You" or "Local Merchant".
+    /// Repairs legacy on-device alert rows where older parser bugs stored "You", "Local Merchant",
+    /// raw DLT sender headers (`Ax-sbipsg-t`, `Ad-sbipsg-t`), `"Rs"`, or raw `"Upi/reversal/..."`,
+    /// and removes legacy multi-DLT duplicate rows on load.
     pub fn repair_legacy_alert_titles(&mut self) -> bool {
         let mut changed = false;
         let snapshot = self.transactions.clone();
@@ -1026,18 +1228,54 @@ impl CopilotState {
             if t.source != TxnSource::UpiAlert && t.source != TxnSource::SimulatedUpi {
                 continue;
             }
-            let is_bad_you = t.title.trim().eq_ignore_ascii_case("you")
-                || t.merchant.trim().eq_ignore_ascii_case("you");
-            let is_local_merchant = t.title.trim().eq_ignore_ascii_case("local merchant")
-                || t.merchant.trim().eq_ignore_ascii_case("local merchant");
-            if !is_bad_you && !is_local_merchant {
+            let raw_t = t.title.trim();
+            let raw_m = t.merchant.trim();
+            let lower_t = raw_t.to_ascii_lowercase();
+            let lower_n = t.notes.to_ascii_lowercase();
+
+            let is_bad_you = raw_t.eq_ignore_ascii_case("you") || raw_m.eq_ignore_ascii_case("you");
+            let is_local_merchant = raw_t.eq_ignore_ascii_case("local merchant")
+                || raw_m.eq_ignore_ascii_case("local merchant");
+            let is_bad_rs = raw_t.eq_ignore_ascii_case("rs") || raw_m.eq_ignore_ascii_case("rs");
+            let is_dlt_garbage = is_dlt_header(raw_t)
+                || is_dlt_header(raw_m)
+                || lower_t.contains("sbipsg")
+                || lower_t.contains("sbiinb")
+                || lower_t.contains("hdfcbk")
+                || lower_t.contains("icicit")
+                || lower_t.contains("axisbk");
+            let is_raw_reversal = lower_t.starts_with("upi/reversal")
+                || lower_t.starts_with("upi reversal")
+                || lower_n.contains("upi/reversal");
+
+            if is_raw_reversal
+                && (t.title != "UPI Reversal · Refund"
+                    || t.txn_kind != TxnKind::Income
+                    || t.utr.is_empty())
+            {
+                if t.utr.is_empty() {
+                    if let Some(utr) = extract_utr_reference(&format!("{} {}", t.title, t.notes)) {
+                        t.utr = utr;
+                    }
+                }
+                t.title = "UPI Reversal · Refund".into();
+                t.merchant = "UPI Reversal".into();
+                t.txn_kind = TxnKind::Income;
+                t.category = Category::Transfer;
+                t.brand_key = "bank_in".into();
+                t.needs_review = false;
+                t.confidence = Confidence::High;
+                changed = true;
+                continue;
+            }
+
+            if !is_bad_you && !is_local_merchant && !is_bad_rs && !is_dlt_garbage {
                 continue;
             }
 
             if is_bad_you && t.txn_kind == TxnKind::Expense {
                 t.txn_kind = TxnKind::Income;
                 t.category = Category::Salary;
-                changed = true;
             }
 
             let vpa_lower = t.vpa.trim().to_ascii_lowercase();
@@ -1054,39 +1292,98 @@ impl CopilotState {
                             .find(|m| m.vpa_or_key.eq_ignore_ascii_case(&pk))
                     })
                 })
-                .map(|m| m.display_title.clone())
+                .map(|m| (m.display_title.clone(), Some(m.category)))
                 .or_else(|| {
                     phone_opt.as_ref().and_then(|p| {
                         snapshot
                             .iter()
                             .find(|o| {
-                                !o.title.eq_ignore_ascii_case("you")
-                                    && !o.title.eq_ignore_ascii_case("local merchant")
+                                !is_placeholder_counterparty(&o.title)
                                     && !o.title.contains('@')
                                     && extract_indian_phone_from_vpa(&o.vpa).as_deref()
                                         == Some(p.as_str())
                             })
-                            .map(|o| o.title.clone())
+                            .map(|o| (o.title.clone(), Some(o.category)))
                     })
                 });
 
-            if let Some(real_name) = mapped {
+            if let Some((real_name, cat_opt)) = mapped {
                 t.title = real_name.clone();
                 t.merchant = real_name;
+                if let Some(cat) = cat_opt {
+                    t.category = cat;
+                }
                 t.needs_review = false;
                 t.confidence = Confidence::High;
                 changed = true;
             } else if !vpa_lower.is_empty() {
                 t.title = vpa_lower.clone();
                 t.merchant = vpa_lower;
+                t.needs_review = true;
                 changed = true;
             } else if is_bad_you {
                 t.title = "UPI Sender".into();
                 t.merchant = "UPI Sender".into();
                 t.needs_review = true;
                 changed = true;
+            } else {
+                // Bad DLT header or "Rs" -> honest fallback & review badge
+                let bank_label = if lower_t.contains("sbi") || lower_n.contains("sbi") {
+                    "Bank Transfer (SBI)"
+                } else if lower_t.contains("hdfc") || lower_n.contains("hdfc") {
+                    "Bank Transfer (HDFC)"
+                } else if lower_t.contains("icic") || lower_n.contains("icic") {
+                    "Bank Transfer (ICICI)"
+                } else if lower_t.contains("axis") || lower_n.contains("axis") {
+                    "Bank Transfer (Axis)"
+                } else {
+                    "Bank Transfer"
+                };
+                t.title = bank_label.into();
+                t.merchant = bank_label.into();
+                t.category = Category::Other;
+                t.brand_key = "bank".into();
+                t.needs_review = true;
+                t.confidence = Confidence::Low;
+                changed = true;
             }
         }
+
+        // Remove duplicate legacy SMS rows sharing exact (utr, amount, kind) OR same-day bad-row mirror
+        let mut keep = vec![true; self.transactions.len()];
+        for i in 0..self.transactions.len() {
+            if !keep[i] {
+                continue;
+            }
+            for j in (i + 1)..self.transactions.len() {
+                if !keep[j] {
+                    continue;
+                }
+                let a = &self.transactions[i];
+                let b = &self.transactions[j];
+                if a.amount_paise != b.amount_paise || a.txn_kind != b.txn_kind {
+                    continue;
+                }
+                let same_utr = !a.utr.is_empty() && a.utr == b.utr;
+                let same_day = a.occurred_at_ist.get(..10) == b.occurred_at_ist.get(..10);
+                let both_alert = a.source == TxnSource::UpiAlert && b.source == TxnSource::UpiAlert;
+                let same_generic_or_title = a.title.eq_ignore_ascii_case(&b.title)
+                    || (is_generic_title(&a.title) && is_generic_title(&b.title));
+                if same_utr || (both_alert && same_day && same_generic_or_title) {
+                    keep[j] = false;
+                    changed = true;
+                }
+            }
+        }
+        if keep.iter().any(|&k| !k) {
+            let mut idx = 0usize;
+            self.transactions.retain(|_| {
+                let k = keep[idx];
+                idx += 1;
+                k
+            });
+        }
+
         if changed {
             self.refresh_budget_alert_flags();
         }
@@ -1102,35 +1399,87 @@ impl CopilotState {
         txn_kind: TxnKind,
         is_autopay: bool,
     ) -> usize {
+        self.resolve_vendor_with_options(
+            txn_id,
+            display_title,
+            category,
+            txn_kind,
+            None,
+            is_autopay,
+            true,
+        )
+    }
+
+    pub fn resolve_vendor_with_options(
+        &mut self,
+        txn_id: &str,
+        display_title: &str,
+        category: Category,
+        txn_kind: TxnKind,
+        vendor_tag: Option<&str>,
+        is_autopay: bool,
+        remember_all: bool,
+    ) -> usize {
         let clean_title = display_title.trim();
         if clean_title.is_empty() {
             return 0;
         }
-        let Some(target_vpa_or_key) = self
+        let clean_tag = vendor_tag
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let Some((target_vpa, target_merchant, target_key)) = self
             .transactions
             .iter()
             .find(|t| t.id == txn_id)
             .map(|t| {
-                if !t.vpa.trim().is_empty() {
-                    t.vpa.to_ascii_lowercase()
+                let v = t.vpa.trim().to_ascii_lowercase();
+                let m = t.merchant.trim().to_string();
+                let key = if !v.is_empty() {
+                    v.clone()
                 } else {
-                    t.merchant.to_ascii_lowercase()
-                }
+                    format!("name:{}", m.to_ascii_lowercase())
+                };
+                (v, m, key)
             })
         else {
             return 0;
         };
 
         let (_, brand_key, _) =
-            infer_category_and_brand(clean_title, &target_vpa_or_key, "", txn_kind);
+            infer_category_and_brand(clean_title, &target_vpa, "", txn_kind);
 
-        self.remember_vpa_mapping(&target_vpa_or_key, clean_title, category, txn_kind, is_autopay);
+        let target_phone = extract_indian_phone_from_vpa(&target_vpa);
+        if remember_all {
+            let mut aliases = Vec::new();
+            if !target_vpa.is_empty() {
+                aliases.push(target_vpa.clone());
+            }
+            if !target_merchant.is_empty() && !is_generic_title(&target_merchant) {
+                aliases.push(target_merchant.clone());
+                aliases.push(format!("name:{}", target_merchant.to_ascii_lowercase()));
+            }
+            if let Some(ref p) = target_phone {
+                aliases.push(format!("phone:{p}"));
+            }
+            self.remember_vendor_rule(
+                &target_key,
+                clean_title,
+                category,
+                txn_kind,
+                clean_tag.as_deref(),
+                is_autopay,
+                &aliases,
+            );
+        }
 
-        let target_phone = extract_indian_phone_from_vpa(&target_vpa_or_key);
         let mut updated = 0usize;
         for t in &mut self.transactions {
-            let matches_key = (!t.vpa.is_empty() && t.vpa.eq_ignore_ascii_case(&target_vpa_or_key))
-                || t.merchant.eq_ignore_ascii_case(&target_vpa_or_key)
+            let matches_key = (!target_vpa.is_empty() && t.vpa.eq_ignore_ascii_case(&target_vpa))
+                || (!target_merchant.is_empty()
+                    && !is_generic_title(&target_merchant)
+                    && t.merchant.eq_ignore_ascii_case(&target_merchant))
                 || target_phone
                     .as_ref()
                     .map(|p| {
@@ -1138,7 +1487,7 @@ impl CopilotState {
                             && extract_indian_phone_from_vpa(&t.vpa).as_deref() == Some(p.as_str())
                     })
                     .unwrap_or(false);
-            if t.id == txn_id || (t.needs_review && matches_key) {
+            if t.id == txn_id || (remember_all && matches_key) {
                 t.title = clean_title.to_string();
                 t.merchant = clean_title.to_string();
                 t.category = category;
@@ -1147,6 +1496,15 @@ impl CopilotState {
                 t.brand_key = brand_key.clone();
                 t.confidence = Confidence::High;
                 t.needs_review = false;
+                if let Some(ref tag) = clean_tag {
+                    if !t.notes.to_ascii_lowercase().contains(&tag.to_ascii_lowercase()) {
+                        if t.notes.trim().is_empty() {
+                            t.notes = tag.clone();
+                        } else {
+                            t.notes = format!("{tag} · {}", t.notes);
+                        }
+                    }
+                }
                 updated += 1;
             }
         }
@@ -1208,6 +1566,31 @@ impl CopilotState {
         }
         (synced, failed)
     }
+}
+
+fn is_generic_title(title: &str) -> bool {
+    let lower = title.trim().to_ascii_lowercase();
+    is_dlt_header(title)
+        || lower.is_empty()
+        || lower == "rs"
+        || lower == "phonepe payment"
+        || lower == "upi transfer"
+        || lower == "bank transfer"
+        || lower.starts_with("bank transfer (")
+        || lower == "atm cash withdrawal"
+        || lower == "card spend"
+        || lower == "upi sender"
+}
+
+fn extract_note_account_tail(notes: &str) -> Option<&str> {
+    if let Some(pos) = notes.find("A/C *") {
+        let rest = &notes[pos + 5..];
+        let tok = rest.split_whitespace().next().unwrap_or("").trim();
+        if (3..=4).contains(&tok.len()) && tok.chars().all(|c| c.is_ascii_digit()) {
+            return Some(tok);
+        }
+    }
+    None
 }
 
 fn normalize_match_token(s: &str) -> String {
