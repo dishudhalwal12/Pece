@@ -5,9 +5,15 @@
 //! opaque native iOS push/pop tab transitions, activity filters, AI prompt
 //! state, and native Tauri v2 haptics.
 
+mod render;
+mod sheets;
+mod store;
+
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use pece_core::agents::run_orchestrator;
+use pece_core::parser::parse_indian_amount_to_paise;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{
@@ -70,6 +76,8 @@ impl SheetState {
 thread_local! {
     static WALLET_SHEET: Rc<RefCell<SheetState>> = Rc::new(RefCell::new(SheetState::new("wallet")));
     static ACTIVITY_SHEET: Rc<RefCell<SheetState>> = Rc::new(RefCell::new(SheetState::new("activity")));
+    static PROFILE_SHEET: Rc<RefCell<SheetState>> = Rc::new(RefCell::new(SheetState::new("profile")));
+    static AI_RUN_GENERATION: Cell<u32> = const { Cell::new(0) };
 }
 
 #[wasm_bindgen]
@@ -85,7 +93,7 @@ pub fn start() {
         .to_string();
 
     let initial = match requested.as_str() {
-        "wallet" | "ai" | "activity" => requested,
+        "wallet" | "ai" | "activity" | "profile" => requested,
         _ => "wallet".to_string(),
     };
 
@@ -93,6 +101,7 @@ pub fn start() {
 
     wire_navigation();
     wire_wallet_actions();
+    wire_copilot_hub();
     wire_ai();
     wire_activity();
     wire_sheets();
@@ -101,12 +110,18 @@ pub fn start() {
     wire_press_feedback();
     wire_outside_dismissal();
     wire_hash_changes();
+    sheets::wire_modals();
 
     for item in query_all(".activity-item") {
         let _ = item.remove_attribute("hidden");
     }
+    render::sync_all_views();
     refresh_activity_filter();
     apply_active_screen_immediately(&initial);
+    store::hydrate_state_async(|| {
+        render::sync_all_views();
+        refresh_activity_filter();
+    });
     init_splash();
 }
 
@@ -276,7 +291,7 @@ fn fallback_vibrate(ms: f64) {
     }
 }
 
-fn haptic_impact(style: &str) {
+pub(crate) fn haptic_impact(style: &str) {
     let payload = js_sys::Object::new();
     let _ = js_sys::Reflect::set(
         &payload,
@@ -292,7 +307,7 @@ fn haptic_impact(style: &str) {
     }
 }
 
-fn haptic_selection() {
+pub(crate) fn haptic_selection() {
     let payload = js_sys::Object::new();
     if !invoke_tauri("plugin:haptics|selection_feedback", payload.as_ref()) {
         fallback_vibrate(5.0);
@@ -368,7 +383,7 @@ fn is_ai_screen() -> bool {
 
 /* ─────────────────────────────── toast ──────────────────────────────────── */
 
-fn toast(message: &str) {
+pub(crate) fn toast(message: &str) {
     let Some(element) = query("#toast") else {
         return;
     };
@@ -576,7 +591,7 @@ fn wire_hash_changes() {
             .and_then(|window| window.location().hash().ok())
             .unwrap_or_default();
         let screen = requested.trim_start_matches('#').to_string();
-        if matches!(screen.as_str(), "wallet" | "ai" | "activity") {
+        if matches!(screen.as_str(), "wallet" | "ai" | "activity" | "profile") {
             set_screen(&screen);
         }
     });
@@ -585,10 +600,10 @@ fn wire_hash_changes() {
 /* ───────────────── Pinned-Header Collapsible Sheet Physics ──────────────── */
 
 fn sheet_state_for(name: &str) -> Rc<RefCell<SheetState>> {
-    if name == "activity" {
-        ACTIVITY_SHEET.with(Rc::clone)
-    } else {
-        WALLET_SHEET.with(Rc::clone)
+    match name {
+        "activity" => ACTIVITY_SHEET.with(Rc::clone),
+        "profile" => PROFILE_SHEET.with(Rc::clone),
+        _ => WALLET_SHEET.with(Rc::clone),
     }
 }
 
@@ -609,6 +624,8 @@ fn measure_hero_height(name: &str) -> f64 {
     }
     if name == "wallet" {
         336.0
+    } else if name == "profile" {
+        340.0
     } else {
         456.0
     }
@@ -658,7 +675,11 @@ fn render_sheet_pose(name: &str, p: f64, overscroll: f64, full_h: f64, dragging:
 
 #[wasm_bindgen]
 pub fn debug_sheet_pose(screen: &str, p: f64, overscroll: f64) {
-    let name: &'static str = if screen == "activity" { "activity" } else { "wallet" };
+    let name: &'static str = match screen {
+        "activity" => "activity",
+        "profile" => "profile",
+        _ => "wallet",
+    };
     let full_h = measure_hero_height(name);
     {
         let state_rc = sheet_state_for(name);
@@ -683,6 +704,7 @@ fn sync_companion_button(active_screen: &str) {
     let expanded = match active_screen {
         "wallet" => WALLET_SHEET.with(|s| s.borrow().p < 0.5),
         "activity" => ACTIVITY_SHEET.with(|s| s.borrow().p < 0.5),
+        "profile" => PROFILE_SHEET.with(|s| s.borrow().p < 0.5),
         _ => false,
     };
     let _ = companion.set_attribute("aria-expanded", if expanded { "true" } else { "false" });
@@ -782,6 +804,10 @@ fn wire_companion_toggle() {
             "activity" => {
                 let is_expanded = sheet_state_for("activity").borrow().p < 0.5;
                 snap_sheet("activity", !is_expanded, true, false);
+            }
+            "profile" => {
+                let is_expanded = sheet_state_for("profile").borrow().p < 0.5;
+                snap_sheet("profile", !is_expanded, true, false);
             }
             _ => {
                 haptic_impact("light");
@@ -904,14 +930,14 @@ fn end_sheet_drag(name: &'static str) {
 
 fn is_sheet_interactive_target(target: &Element) -> bool {
     target
-        .closest(".grab-handle-hit, button, a, input, .filter-menu, .activity-search")
+        .closest(".grab-handle-hit, button, a, input, select, textarea, form, .filter-menu, .activity-search")
         .ok()
         .flatten()
         .is_some()
 }
 
 fn wire_sheets() {
-    for name in ["wallet", "activity"] {
+    for name in ["wallet", "activity", "profile"] {
         let Some(screen_el) = screen_element(name) else {
             continue;
         };
@@ -1155,7 +1181,7 @@ fn wire_sheets() {
             let Ok(pe) = event.dyn_into::<PointerEvent>() else {
                 return;
             };
-            for name in ["wallet", "activity"] {
+            for name in ["wallet", "activity", "profile"] {
                 let state_rc = sheet_state_for(name);
                 let active_ptr = {
                     let st = state_rc.borrow();
@@ -1178,7 +1204,7 @@ fn wire_sheets() {
                     .dyn_into::<PointerEvent>()
                     .map(|pe| pe.pointer_type())
                     .unwrap_or_default();
-                for name in ["wallet", "activity"] {
+                for name in ["wallet", "activity", "profile"] {
                     let state_rc = sheet_state_for(name);
                     let active_ptr = {
                         let st = state_rc.borrow();
@@ -1215,50 +1241,47 @@ fn wire_wallet_actions() {
             }
             "notifications" => {
                 haptic_impact("light");
-                if let Some(dot) = query(".unread-dot") {
-                    let was_read = dot.class_list().contains("is-read");
-                    let now_read = !was_read;
-                    set_class(&dot, "is-read", now_read);
-                    if let Some(button) = query(".notification-button") {
-                        let _ = button.set_attribute(
-                            "aria-label",
-                            if now_read {
-                                "Notifications"
-                            } else {
-                                "Notifications, 1 unread"
-                            },
-                        );
-                    }
-                    toast(if now_read {
-                        "You're all caught up."
-                    } else {
-                        "1 unread notification."
-                    });
-                }
+                sheets::open_alerts_sheet();
             }
             "profile" => {
                 haptic_impact("light");
-                toast("Profile and security live here.");
+                set_screen("profile");
             }
             "transfer" => {
                 haptic_impact("light");
-                toast("Choose a recipient in the next step.");
+                sheets::open_upi_pay_sheet();
             }
             "add-money" => {
                 haptic_impact("light");
-                toast("Select a card to add money.");
+                sheets::open_ingest_sheet("manual");
+            }
+            "open-inbox" => {
+                haptic_impact("light");
+                sheets::open_inbox_sheet();
+            }
+            "cycle-period" => {
+                haptic_selection();
+                store::cycle_period();
+                render::sync_all_views();
             }
             "add-account" => {
                 haptic_impact("light");
-                toast("Connect a new account.");
+                sheets::open_ingest_sheet("csv");
             }
             "card-add" => {
                 haptic_impact("light");
-                toast("Add a new payment card.");
+                sheets::open_ingest_sheet("paste");
             }
             "composer-attach" => {
                 haptic_impact("light");
-                toast("Attach a receipt or screenshot.");
+                if let Some(chips) = query("#ai-quick-chips") {
+                    let is_hidden = chips.has_attribute("hidden");
+                    if is_hidden {
+                        let _ = chips.remove_attribute("hidden");
+                    } else {
+                        let _ = chips.set_attribute("hidden", "");
+                    }
+                }
             }
             "focus-ai" => {
                 haptic_impact("light");
@@ -1274,7 +1297,7 @@ fn wire_wallet_actions() {
             "today-transactions" => {
                 haptic_selection();
                 select_filter("all");
-                toast("Showing all three transactions.");
+                toast("Showing Today & active ledger.");
             }
             "yesterday-transactions" => {
                 haptic_impact("light");
@@ -1285,7 +1308,215 @@ fn wire_wallet_actions() {
     }
 }
 
+fn wire_copilot_hub() {
+    for sel in ["#wallet-tx-list", "#activity-tx-list"] {
+        if let Some(list) = query(sel) {
+            on_element(&list, "click", |event| {
+                let Some(target) = event.target().and_then(|t| t.dyn_into::<Element>().ok()) else {
+                    return;
+                };
+                if let Ok(Some(card)) = target.closest("[data-txn-id]") {
+                    if let Some(txn_id) = card.get_attribute("data-txn-id") {
+                        haptic_selection();
+                        sheets::open_txn_detail_sheet(&txn_id);
+                    }
+                }
+            });
+        }
+    }
+
+    if let Some(profile_tray) = query("#profile-tray-content") {
+        on_element(&profile_tray, "click", |event| {
+            let Some(target) = event.target().and_then(|t| t.dyn_into::<Element>().ok()) else {
+                return;
+            };
+            let Some(btn) = target.closest("button").ok().flatten() else {
+                return;
+            };
+            if let Some(rem_id) = btn.get_attribute("data-reminder-toggle") {
+                haptic_selection();
+                store::mutate_state(|s| {
+                    s.mark_reminder_paid(&rem_id);
+                });
+                render::sync_all_views();
+                toast("Updated bill reminder status.");
+                return;
+            }
+            if let Some(action) = btn.get_attribute("data-action") {
+                if action == "retry-outbox" {
+                    haptic_impact("medium");
+                    let (synced, failed) = store::mutate_state(|s| s.process_outbox_fifo(false));
+                    render::sync_all_views();
+                    toast(&format!(
+                        "FIFO Outbox: {synced} synced cleanly, {failed} remaining."
+                    ));
+                } else if action == "reset-demo" {
+                    haptic_impact("medium");
+                    store::reset_state_to_seed(|| {
+                        render::sync_all_views();
+                        refresh_activity_filter();
+                    });
+                    toast("Reset Pece ledger & privacy shield to clean seed.");
+                }
+            }
+        });
+
+        on_element(&profile_tray, "submit", |event| {
+            event.prevent_default();
+            let Some(form) = event.target().and_then(|t| t.dyn_into::<Element>().ok()) else {
+                return;
+            };
+            if form.id() == "gemini-key-form" {
+                haptic_impact("light");
+                if let Some(inp) = query("#gemini-key-input").and_then(|e| e.dyn_into::<HtmlInputElement>().ok()) {
+                    let key = inp.value().trim().to_string();
+                    if key != "••••••••" {
+                        store::mutate_state(|s| {
+                            s.settings.gemini_api_key = key;
+                        });
+                        render::sync_all_views();
+                        toast("BYOK Gemini key saved locally (Zero-PII mode).");
+                    } else {
+                        toast("Gemini key already stored locally.");
+                    }
+                }
+            }
+        });
+    }
+
+    if let Some(checkin_form) = query("#checkin-form") {
+        on_element(&checkin_form, "submit", |event| {
+            event.prevent_default();
+            haptic_impact("medium");
+            let raw = query("#checkin-bank-input")
+                .and_then(|e| e.dyn_into::<HtmlInputElement>().ok())
+                .map(|i| i.value())
+                .unwrap_or_default();
+            let Some(actual_paise) = parse_indian_amount_to_paise(&raw) else {
+                toast("Enter a valid actual bank balance (₹).");
+                return;
+            };
+            let check = store::mutate_state(|s| s.set_actual_bank_balance(actual_paise, true));
+            render::sync_all_views();
+            if check.drift_paise == 0 {
+                toast("Bank Check-In verified: ₹0.00 drift!");
+            } else {
+                toast(&format!(
+                    "Check-In drift: {} unaccounted.",
+                    pece_core::types::format_inr(check.drift_paise)
+                ));
+            }
+        });
+    }
+}
+
 /* ───────────────────────────────── AI ──────────────────────────────────── */
+
+fn execute_ai_query(question_text: String) {
+    let trimmed = question_text.trim().to_string();
+    if trimmed.is_empty() {
+        toast("Type a question for Pece.");
+        return;
+    }
+
+    haptic_impact("light");
+    if let Some(chips) = query("#ai-quick-chips") {
+        let _ = chips.set_attribute("hidden", "");
+    }
+    set_text("#chat-question", &trimmed);
+    set_text("#chat-time", &clock_now());
+
+    if let Some(reply) = query("#chat-reply") {
+        reply.set_text_content(Some(""));
+    }
+    if let Some(card) = query("#chat-card") {
+        set_class(&card, "has-reply", false);
+    }
+    if let Some(thinking) = query("#thinking-copy") {
+        thinking.set_text_content(Some("Running 5-Agent Loop..."));
+    }
+    if let Some(screen) = query(".screen--ai") {
+        set_class(&screen, "is-answering", true);
+    }
+
+    let run_gen = AI_RUN_GENERATION.with(|g| {
+        let next = g.get().wrapping_add(1);
+        g.set(next);
+        next
+    });
+
+    let result = store::mutate_state(|s| run_orchestrator(s, &trimmed));
+    let api_key = store::with_state(|s| s.settings.gemini_api_key.clone());
+    store::LAST_RUN.with(|r| *r.borrow_mut() = Some(result.clone()));
+
+    render::render_ai_cards(&result.insight_cards);
+
+    for stage_idx in 0..result.steps.len() {
+        let res_clone = result.clone();
+        let delay = (stage_idx as i32) * 140;
+        schedule(delay, move || {
+            let current = AI_RUN_GENERATION.with(|g| g.get() == run_gen);
+            if !current {
+                return;
+            }
+            render::render_agent_trace(&res_clone, Some(stage_idx));
+            if let Some(thinking) = query("#thinking-copy") {
+                thinking.set_text_content(Some(&format!(
+                    "{} · {}",
+                    res_clone.steps[stage_idx].stage.as_str(),
+                    res_clone.steps[stage_idx].agent_name
+                )));
+            }
+        });
+    }
+
+    let final_delay = (result.steps.len() as i32) * 140 + 60;
+    let res_final = result.clone();
+    schedule(final_delay, move || {
+        let current = AI_RUN_GENERATION.with(|g| g.get() == run_gen);
+        if !current {
+            return;
+        }
+        render::render_agent_trace(&res_final, None);
+        if let Some(reply) = query("#chat-reply") {
+            reply.set_text_content(Some(&res_final.answer));
+        }
+        if let Some(card) = query("#chat-card") {
+            set_class(&card, "has-reply", true);
+        }
+        if let Some(thinking) = query("#thinking-copy") {
+            let copy = if res_final.policy_refusal.is_some() {
+                "Policy Boundary Active."
+            } else {
+                "Verified by Orchestrator."
+            };
+            thinking.set_text_content(Some(copy));
+        }
+        if let Some(screen) = query(".screen--ai") {
+            set_class(&screen, "is-answering", false);
+        }
+        if let Some(prompt) = res_final.anonymized_gemini_prompt.clone() {
+            let run_id_for_cb = res_final.run_id.clone();
+            store::polish_answer_with_gemini_if_configured(
+                api_key.clone(),
+                prompt,
+                run_id_for_cb,
+                |expected_id, polished| {
+                    let matches_last = store::LAST_RUN
+                        .with(|r| r.borrow().as_ref().map(|x| x.run_id == expected_id).unwrap_or(false));
+                    if matches_last {
+                        if let Some(reply) = query("#chat-reply") {
+                            reply.set_text_content(Some(polished));
+                        }
+                    }
+                },
+            );
+        }
+        if let Some(approval) = res_final.pending_approval.clone() {
+            sheets::open_approval_sheet(approval);
+        }
+    });
+}
 
 fn wire_ai() {
     let Some(form) = query("#composer") else {
@@ -1300,63 +1531,26 @@ fn wire_ai() {
     let input_for_reset = input.clone();
     let input_for_enter = input.clone();
 
-    let card = query("#chat-card");
-    let reply = query("#chat-reply");
-    let thinking = query("#thinking-copy");
-    let screen = query(".screen--ai");
-
     on_element(&form, "submit", move |event| {
         event.prevent_default();
-
         let question_text = input_for_enter.value().trim().to_string();
         if question_text.is_empty() {
             let _ = input_for_enter.focus();
             toast("Type a question for Pece.");
             return;
         }
-
-        haptic_impact("light");
         input_for_reset.set_value("");
-        set_text("#chat-question", &question_text);
-        set_text("#chat-time", &clock_now());
-
-        if let Some(reply) = &reply {
-            reply.set_text_content(Some(""));
-        }
-        if let Some(card) = &card {
-            set_class(card, "has-reply", false);
-        }
-        if let Some(thinking) = &thinking {
-            thinking.set_text_content(Some("Thinking..."));
-        }
-        if let Some(screen) = &screen {
-            set_class(screen, "is-answering", true);
-        }
-
-        let _ = input_for_enter.focus();
-
-        let card = card.clone();
-        let reply = reply.clone();
-        let thinking = thinking.clone();
-        let screen = screen.clone();
-
-        schedule(1250, move || {
-            if let Some(reply) = reply {
-                reply.set_text_content(Some(
-                    "You're on YouTube (₹149), Spotify (₹119) and Figma (₹1,250). Annual Spotify saves ₹1,999/yr.",
-                ));
-            }
-            if let Some(card) = card {
-                set_class(&card, "has-reply", true);
-            }
-            if let Some(thinking) = thinking {
-                thinking.set_text_content(Some("Here's what I found."));
-            }
-            if let Some(screen) = screen {
-                set_class(&screen, "is-answering", false);
-            }
-        });
+        execute_ai_query(question_text);
     });
+
+    for chip in query_all("[data-quick-prompt]") {
+        let Some(prompt) = chip.get_attribute("data-quick-prompt") else {
+            continue;
+        };
+        on_element(&chip, "click", move |_| {
+            execute_ai_query(prompt.clone());
+        });
+    }
 
     if let Some(input) = query("#composer-input") {
         on_element(&input, "keydown", |event| {
@@ -1372,20 +1566,29 @@ fn wire_ai() {
         });
     }
 
-    for toggle in query_all(".mini-toggle") {
-        let handler_toggle = toggle.clone();
-        on_element(&toggle, "click", move |_| {
-            haptic_selection();
-            let enabled = handler_toggle
-                .get_attribute("aria-checked")
-                .as_deref()
-                == Some("true");
-            let next = !enabled;
-            let _ =
-                handler_toggle.set_attribute("aria-checked", if next { "true" } else { "false" });
-            set_class(&handler_toggle, "is-on", next);
-            if let Some(card) = handler_toggle.closest(".suggest-card").ok().flatten() {
-                set_class(&card, "is-accepted", next);
+    if let Some(suggestions) = query("#ai-suggestions") {
+        on_element(&suggestions, "click", |event| {
+            let Some(target) = event.target().and_then(|t| t.dyn_into::<Element>().ok()) else {
+                return;
+            };
+            if let Ok(Some(toggle)) = target.closest(".mini-toggle") {
+                haptic_selection();
+                let enabled = toggle.get_attribute("aria-checked").as_deref() == Some("true");
+                let next = !enabled;
+                let _ = toggle.set_attribute("aria-checked", if next { "true" } else { "false" });
+                set_class(&toggle, "is-on", next);
+                if let Some(card) = toggle.closest(".suggest-card").ok().flatten() {
+                    set_class(&card, "is-accepted", next);
+                }
+                return;
+            }
+            if let Ok(Some(card)) = target.closest(".suggest-card") {
+                if let Some(txn_id) = card.get_attribute("data-insight-txn") {
+                    if !txn_id.is_empty() {
+                        haptic_selection();
+                        sheets::open_txn_detail_sheet(&txn_id);
+                    }
+                }
             }
         });
     }
@@ -1425,7 +1628,7 @@ fn selected_filter() -> String {
         .unwrap_or_else(|| "all".to_string())
 }
 
-fn refresh_activity_filter() {
+pub(crate) fn refresh_activity_filter() {
     let filter = selected_filter();
     let search = query("#activity-search-input")
         .and_then(|element| element.dyn_into::<HtmlInputElement>().ok())
@@ -1444,7 +1647,14 @@ fn refresh_activity_filter() {
 
         let category_matches = match filter.as_str() {
             "income" => category == "income",
-            "expense" => category == "expense",
+            "Food" | "Travel" | "Shopping" | "Entertainment" | "Bills" => {
+                haystack.contains(&filter.to_ascii_lowercase())
+                    || (filter == "Shopping" && haystack.contains("blinkit"))
+                    || (filter == "Food" && haystack.contains("coffee"))
+                    || (filter == "Bills" && haystack.contains("figma"))
+            }
+            "subscriptions" => haystack.contains("subscription") || haystack.contains("figma"),
+            "flagged" => false,
             _ => category != "income",
         };
         let query_matches = search.is_empty() || haystack.contains(&search);
@@ -1458,6 +1668,8 @@ fn refresh_activity_filter() {
 
     for tray_item in query_all(".tray-filter-item") {
         let category = data(&tray_item, "category").unwrap_or_else(|| "expense".into());
+        let flagged = data(&tray_item, "flagged").unwrap_or_else(|| "0".into());
+        let autopay = data(&tray_item, "autopay").unwrap_or_else(|| "0".into());
         let haystack = format!(
             "{} {}",
             data(&tray_item, "search").unwrap_or_default(),
@@ -1465,9 +1677,11 @@ fn refresh_activity_filter() {
         )
         .to_lowercase();
         let category_matches = match filter.as_str() {
+            "all" => true,
             "income" => category == "income",
-            "expense" => category == "expense",
-            _ => true,
+            "subscriptions" => autopay == "1",
+            "flagged" => flagged == "1",
+            other => category.eq_ignore_ascii_case(other),
         };
         let query_matches = search.is_empty() || haystack.contains(&search);
         set_class(&tray_item, "is-filtered-out", !(category_matches && query_matches));

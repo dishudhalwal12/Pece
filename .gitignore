@@ -1,4 +1,5 @@
 /target/
+/pece-core/target/
 src-tauri/target/
 /dist/
 node_modules/

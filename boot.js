@@ -18,7 +18,7 @@ if (params.has("nosplash")) {
 }
 
 /* Put the correct sheet on screen before the WASM payload lands. */
-const knownScreens = ["wallet", "ai", "activity"];
+const knownScreens = ["wallet", "activity", "profile", "ai"];
 const requested = window.location.hash.replace(/^#/, "");
 const initial = knownScreens.includes(requested) ? requested : "wallet";
 

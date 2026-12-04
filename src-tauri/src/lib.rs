@@ -1,7 +1,38 @@
-//! Pece native shell.
+//! Pece native shell + SQLite core store.
 //!
-//! The entire interface is the Rust/WASM frontend in `../dist`. This shell is
-//! intentionally tiny so the same build runs on iOS, Android, macOS and Windows.
+//! Static semantic HTML + Rust/WASM frontend in `../dist` pairs with bundled
+//! SQLite persistence (`pece.db`) across iOS, Android, macOS, and Windows.
+
+mod core;
+
+use std::sync::Mutex;
+
+use core::db::Database;
+use pece_core::types::CopilotState;
+use tauri::Manager;
+
+struct AppDbState(Mutex<Database>);
+
+#[tauri::command]
+fn load_copilot_state(db: tauri::State<'_, AppDbState>) -> Result<CopilotState, String> {
+    let guard = db.0.lock().map_err(|_| "db lock poisoned".to_string())?;
+    guard.load_state().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_copilot_state(
+    state: CopilotState,
+    db: tauri::State<'_, AppDbState>,
+) -> Result<(), String> {
+    let mut guard = db.0.lock().map_err(|_| "db lock poisoned".to_string())?;
+    guard.save_state(&state).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn reset_copilot_state(db: tauri::State<'_, AppDbState>) -> Result<CopilotState, String> {
+    let mut guard = db.0.lock().map_err(|_| "db lock poisoned".to_string())?;
+    guard.reset_to_seed().map_err(|e| e.to_string())
+}
 
 #[cfg(target_os = "ios")]
 static NATIVE_SPLASH_DISMISSED: std::sync::atomic::AtomicBool =
@@ -254,16 +285,29 @@ fn dismiss_native_splash(window: tauri::WebviewWindow) {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_haptics::init())
-        .invoke_handler(tauri::generate_handler![dismiss_native_splash])
+        .invoke_handler(tauri::generate_handler![
+            dismiss_native_splash,
+            load_copilot_state,
+            save_copilot_state,
+            reset_copilot_state
+        ])
         .setup(|app| {
+            let db_path = app
+                .path()
+                .app_data_dir()
+                .unwrap_or_else(|_| std::env::temp_dir().join("pece"))
+                .join("pece.db");
+            let db = Database::open_at(&db_path)
+                .or_else(|_| Database::open_in_memory())
+                .expect("failed to initialize Pece SQLite store");
+            app.manage(AppDbState(Mutex::new(db)));
+
             #[cfg(target_os = "ios")]
             {
-                use tauri::Manager;
                 if let Some(window) = app.get_webview_window("main") {
                     configure_ios_webview(&window);
                 }
             }
-            let _ = app;
             Ok(())
         })
         .on_page_load(|webview, _| {

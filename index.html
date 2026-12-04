@@ -241,11 +241,14 @@
         <div class="tray-drag-bar" data-tray-drag="wallet">
           <header class="tray-header">
             <h2>Transaction</h2>
-            <button class="tray-link pressable" type="button" data-nav="activity">See All</button>
+            <div class="tray-header__right">
+              <button class="inbox-pill pressable" id="wallet-inbox-pill" type="button" data-action="open-inbox" hidden></button>
+              <button class="tray-link pressable" type="button" data-nav="activity">See All</button>
+            </div>
           </header>
         </div>
         <div class="tx-scroll" id="wallet-tx-scroll" aria-label="Recent transactions">
-          <div class="tx-list">
+          <div class="tx-list" id="wallet-tx-list">
             <!-- 1. Figma (#000000 autopay) -->
             <article class="tx-card tx-card--black">
               <span class="tx-badge tx-badge--dark" aria-hidden="true">
@@ -419,11 +422,20 @@
               <span class="ai-orb-label" aria-hidden="true">AI</span>
             </span>
           </button>
-          <p class="thinking" id="thinking-copy">Thinking...</p>
+          <p class="thinking" id="thinking-copy">Ready · 5 Agents Active</p>
+          <div class="agent-loop" id="agent-loop-strip" aria-label="Multi-agent execution loop">
+            <span class="loop-pill" data-stage="OBSERVE">OBSERVE</span>
+            <span class="loop-pill" data-stage="ANALYSE">ANALYSE</span>
+            <span class="loop-pill" data-stage="PLAN">PLAN</span>
+            <span class="loop-pill" data-stage="EXECUTE">EXECUTE</span>
+            <span class="loop-pill" data-stage="VERIFY">VERIFY</span>
+            <span class="loop-pill" data-stage="UPDATE">UPDATE</span>
+          </div>
+          <div class="agent-chips" id="agent-chips-row"></div>
         </div>
 
         <div class="ai-lower">
-          <div class="suggestions" aria-label="Subscription suggestions">
+          <div class="suggestions" id="ai-suggestions" aria-label="Live insights">
             <article class="suggest-card">
               <p class="suggest-label">Switch to Monthly</p>
               <p class="suggest-hero"><span class="suggest-number">10</span><span class="suggest-unit">hours</span></p>
@@ -460,11 +472,17 @@
             <p class="chat-question" id="chat-question">Which subscriptions am I using?</p>
             <p class="chat-time" id="chat-time">14:30</p>
             <p class="chat-reply" id="chat-reply" aria-live="polite"></p>
+            <div class="quick-chips" id="ai-quick-chips" hidden>
+              <button class="quick-chip pressable" type="button" data-quick-prompt="Food spend this month?">Food spend this month?</button>
+              <button class="quick-chip pressable" type="button" data-quick-prompt="Find unusual &amp; duplicate expenses">Find unusual &amp; duplicates</button>
+              <button class="quick-chip pressable" type="button" data-quick-prompt="Create ₹25,000 monthly budget to save ₹10,000">Create ₹25,000 budget</button>
+              <button class="quick-chip pressable" type="button" data-quick-prompt="Remind me before upcoming bills">Remind upcoming bills</button>
+            </div>
             <form class="composer" id="composer" autocomplete="off">
-              <button class="composer-add pressable" type="button" data-action="composer-attach" aria-label="Add an attachment">
+              <button class="composer-add pressable" id="composer-add-btn" type="button" data-action="composer-attach" aria-label="Quick prompts">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
               </button>
-              <input class="composer-input" id="composer-input" type="text" inputmode="text" placeholder="ChatGPT50" aria-label="Ask the assistant" maxlength="120">
+              <input class="composer-input" id="composer-input" type="text" inputmode="text" placeholder="Ask Pece Copilot..." aria-label="Ask the assistant" maxlength="160">
               <button class="send-button pressable" type="submit" aria-label="Send message">
                 <svg viewBox="0 0 24 24" aria-hidden="true">
                   <path d="M18.45 5.15 4.85 9.85c-1.05.36-1.02 1.84.04 2.16l4.66 1.4 3.55-3.55a.65.65 0 0 1 .92.92l-3.55 3.55 1.4 4.66c.32 1.06 1.8 1.09 2.16.04l4.7-13.6c.31-.9-.56-1.77-1.46-1.46l1.18 1.18Z" fill="currentColor" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"/>
@@ -512,15 +530,18 @@
           <div class="sheet-hero activity-hero" id="activity-hero">
             <article class="spend-card">
               <div class="spend-copy">
-                <p class="spend-title">September spent</p>
-                <p class="spend-sub"><span>Total Balance</span><span class="usd-chip">INR</span></p>
-                <p class="spend-amount">₹42,850.00</p>
+                <button class="spend-period-btn pressable" id="activity-period-btn" type="button" data-action="cycle-period">
+                  <span id="activity-period-label">This Month</span>
+                  <svg viewBox="0 0 16 16" class="chevron chevron--small" aria-hidden="true"><path d="m3.5 6 4.5 4.5L12.5 6" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                </button>
+                <p class="spend-sub"><span>SIPs &amp; Transfers excluded</span><span class="usd-chip">INR</span></p>
+                <p class="spend-amount" id="activity-spend-amount">₹10,387.00</p>
               </div>
               <div class="spend-visual" aria-hidden="true">
                 <img class="spend-orb" src="assets/iridescent-orb.png" alt="" draggable="false">
-                <span class="spend-gain">
+                <span class="spend-gain" id="activity-money-in">
                   <svg viewBox="0 0 12 12"><path d="M6 2.1 10.2 8.6H1.8L6 2.1Z" fill="currentColor"/></svg>
-                  +₹85,000
+                  +₹94,400
                 </span>
                 <span class="spend-caption">Money in</span>
               </div>
@@ -533,8 +554,14 @@
               </button>
               <div class="filter-menu" id="filter-menu" role="listbox" aria-label="Filter activity">
                 <button class="filter-option is-selected" type="button" role="option" aria-selected="true" data-filter="all">All</button>
+                <button class="filter-option" type="button" role="option" aria-selected="false" data-filter="Food">Food</button>
+                <button class="filter-option" type="button" role="option" aria-selected="false" data-filter="Travel">Travel</button>
+                <button class="filter-option" type="button" role="option" aria-selected="false" data-filter="Shopping">Shopping</button>
+                <button class="filter-option" type="button" role="option" aria-selected="false" data-filter="Entertainment">Entertainment</button>
+                <button class="filter-option" type="button" role="option" aria-selected="false" data-filter="Bills">Bills</button>
                 <button class="filter-option" type="button" role="option" aria-selected="false" data-filter="income">Money in</button>
-                <button class="filter-option" type="button" role="option" aria-selected="false" data-filter="expense">Spent</button>
+                <button class="filter-option" type="button" role="option" aria-selected="false" data-filter="subscriptions">Subscriptions</button>
+                <button class="filter-option" type="button" role="option" aria-selected="false" data-filter="flagged">Flagged (Dups/Spikes)</button>
               </div>
             </div>
 
@@ -612,12 +639,12 @@
       <div class="tray tray--activity" id="activity-tray">
         <div class="tray-drag-bar" data-tray-drag="activity">
           <header class="tray-header tray-header--activity">
-            <h2>Yesterday</h2>
-            <button class="tray-link pressable" type="button" data-action="yesterday-transactions">9 transactions</button>
+            <h2>Yesterday &amp; Ledger</h2>
+            <button class="tray-link pressable" id="yesterday-count-btn" type="button" data-action="yesterday-transactions">9 transactions</button>
           </header>
         </div>
         <div class="tx-scroll" id="activity-tx-scroll" aria-label="Earlier transactions">
-          <div class="tx-list">
+          <div class="tx-list" id="activity-tx-list">
             <!-- Sent to Jamie (#000000) -->
             <article class="tx-card tx-card--black sent-card tray-filter-item" data-category="expense" data-search="jamie transfer">
               <span class="tx-badge tx-badge--dark" aria-hidden="true">
@@ -734,6 +761,77 @@
       </div>
     </section>
 
+    <!-- ═══════════════════════════ TAB 2: BUDGETS & PRIVACY HUB ═══════════════════════════ -->
+    <section class="screen screen--profile" data-screen="profile" aria-label="Budgets and Privacy Hub" aria-hidden="true">
+      <div class="sheet sheet--profile" id="profile-sheet">
+        <div class="pull-aurora" id="profile-pull-aurora" aria-hidden="true">
+          <span class="pull-aurora__glow"></span>
+          <span class="pull-aurora__grain"></span>
+        </div>
+
+        <div class="sheet-header-pin">
+          <header class="topbar topbar--profile" id="profile-topbar">
+            <button class="circle-button profile-back-btn pressable" type="button" data-nav="wallet" aria-label="Back to wallet">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6 9 12l6 6" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <h1 class="topbar__title">Budgets &amp; Guardrails</h1>
+            <button class="circle-button notification-button pressable" type="button" data-action="notifications" aria-label="Alerts and Reminders">
+              <svg class="bell-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M12 2.55c-3.62 0-6.2 2.66-6.2 6.28v3.6c0 .66-.24 1.3-.68 1.8l-1.24 1.4c-.66.75-.13 1.92.87 1.92h14.5c1 0 1.53-1.17.87-1.92l-1.24-1.4a2.74 2.74 0 0 1-.68-1.8v-3.6c0-3.62-2.58-6.28-6.2-6.28Z" fill="currentColor"/>
+                <path d="M9.25 19.1a2.9 2.9 0 0 0 5.5 0" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>
+              </svg>
+              <span class="unread-dot" id="profile-unread-dot" aria-hidden="true"></span>
+            </button>
+          </header>
+        </div>
+
+        <div class="sheet-collapse" id="profile-collapse">
+          <div class="sheet-hero profile-hero" id="profile-hero">
+            <div class="budget-health-card">
+              <div class="budget-health-row">
+                <span class="budget-health-label">Monthly Budget Health</span>
+                <span class="budget-health-figures" id="budget-health-figures">₹10,387 / ₹16,500</span>
+              </div>
+              <div class="budget-bar-track"><span class="budget-bar-fill" id="budget-health-bar" style="width: 63%"></span></div>
+            </div>
+
+            <div class="budget-cats" id="profile-budget-list"></div>
+
+            <div class="checkin-card" id="checkin-card">
+              <div class="checkin-top">
+                <div>
+                  <p class="checkin-kicker">Monthly Bank Check-In</p>
+                  <p class="checkin-expected" id="checkin-expected">Expected ₹136,500.00 · Transfers excl.</p>
+                </div>
+                <span class="checkin-drift" id="checkin-drift">Drift ₹0.00</span>
+              </div>
+              <form class="checkin-form" id="checkin-form">
+                <input class="checkin-input" id="checkin-bank-input" type="text" inputmode="decimal" value="136500.00" placeholder="Actual bank balance (₹)" aria-label="Actual bank balance in rupees">
+                <button class="checkin-btn pressable" type="submit">Verify</button>
+              </form>
+            </div>
+          </div>
+        </div>
+
+        <button class="grab-handle-hit" type="button" data-sheet-toggle="profile" aria-label="Expand reminders and privacy hub">
+          <span class="grab-handle" aria-hidden="true"></span>
+        </button>
+      </div>
+
+      <div class="tray tray--profile" id="profile-tray">
+        <div class="tray-drag-bar" data-tray-drag="profile">
+          <header class="tray-header">
+            <h2>Reminders &amp; Privacy</h2>
+            <button class="tray-link pressable" id="profile-inbox-link" type="button" data-action="open-inbox">Receipt Inbox</button>
+          </header>
+        </div>
+        <div class="tx-scroll" id="profile-tx-scroll" aria-label="Reminders, VPA rules and Privacy Shield">
+          <div class="profile-tray-content" id="profile-tray-content"></div>
+        </div>
+        <div class="tray-veil" aria-hidden="true"></div>
+      </div>
+    </section>
+
     <!-- ═══════════════════════════ SHARED FLOATING DOCK ═══════════════════════════ -->
     <div class="dock" id="dock">
       <div class="dock-center">
@@ -750,7 +848,7 @@
               <circle cx="12" cy="12" r="2.8" fill="currentColor"/>
             </svg>
           </button>
-          <button class="nav-item" type="button" data-tab="profile" data-action="profile" data-tab-index="2" aria-label="Profile">
+          <button class="nav-item" type="button" data-tab="profile" data-nav="profile" data-tab-index="2" aria-label="Budgets and Privacy Hub">
             <svg viewBox="0 0 24 24" class="nav-icon nav-icon--profile" aria-hidden="true">
               <circle cx="12" cy="7.45" r="4.15" fill="currentColor"/>
               <path d="M4.2 19.4c0-3.35 3.42-5.45 7.8-5.45s7.8 2.1 7.8 5.45c0 1.38-1.08 2.35-2.5 2.35H6.7c-1.42 0-2.5-.97-2.5-2.35Z" fill="currentColor"/>
@@ -795,6 +893,21 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7.2 9.8 4.8 4.8 4.8-4.8" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/></svg>
       </button>
     </div>
+
+    <div class="modal-backdrop" id="modal-backdrop" hidden></div>
+    <section class="bottom-sheet" id="bottom-sheet" role="dialog" aria-modal="true" aria-labelledby="bottom-sheet-title" hidden>
+      <div class="bottom-sheet__grab" aria-hidden="true"></div>
+      <header class="bottom-sheet__header">
+        <div>
+          <h2 class="bottom-sheet__title" id="bottom-sheet-title">Pece</h2>
+          <p class="bottom-sheet__subtitle" id="bottom-sheet-subtitle"></p>
+        </div>
+        <button class="circle-button bottom-sheet__close pressable" id="bottom-sheet-close" type="button" aria-label="Close sheet">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7 10 10M17 7 7 17" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/></svg>
+        </button>
+      </header>
+      <div class="bottom-sheet__body" id="bottom-sheet-body"></div>
+    </section>
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
   </main>
