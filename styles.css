@@ -456,37 +456,25 @@ body.is-splash-entering .dock {
   transform: translateX(-50%);
 }
 
-/* Tray flows cleanly below curved black bottom edge and fills remaining viewport */
+/* Tray spans full expanded height below pinned header so swipe-up never clips mid-screen */
 .screen--wallet .tray--wallet,
 .screen--activity .tray--activity,
 .screen--profile .tray--profile {
   position: relative;
-  flex: 1 1 auto;
+  flex: 0 0 auto;
+  height: calc(100% - var(--safe-top) - 44px);
   min-height: 0;
   display: flex;
   flex-direction: column;
   margin-top: -38px;
   padding: 49px 14px 0;
   z-index: 2;
-  overflow: visible;
+  overflow: hidden;
   contain: layout style paint;
   background: linear-gradient(180deg, #f7f7f9 0%, #fcfcfd 72%, #ffffff 100%);
   transform: translate3d(0, var(--sheet-y, 0px), 0);
   will-change: transform;
   transition: transform 0.32s var(--ease-spring);
-}
-
-.screen--wallet .tray--wallet::after,
-.screen--activity .tray--activity::after,
-.screen--profile .tray--profile::after {
-  content: "";
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: 100%;
-  height: 620px;
-  background: #ffffff;
-  pointer-events: none;
 }
 
 .tray--ai {
@@ -537,14 +525,14 @@ body.is-splash-entering .dock {
   display: none;
 }
 
-/* Bottom-dock frosted progressive blur veil strictly anchored behind dock */
+/* Bottom-dock frosted progressive blur veil strictly anchored to screen bottom behind dock */
 .tray-veil {
   position: absolute;
   left: 0;
   right: 0;
   bottom: 0;
   z-index: 45;
-  height: 96px;
+  height: calc(max(28px, var(--safe-bottom)) + 68px);
   background: linear-gradient(
     180deg,
     rgba(255, 255, 255, 0) 0%,
@@ -2369,6 +2357,15 @@ body[data-screen="ai"] .ai-chip {
 
 .dock-companion[aria-expanded="true"] svg {
   transform: rotate(180deg);
+}
+
+body[data-screen="wallet"] .dock-companion,
+body[data-screen="activity"] .dock-companion,
+body[data-screen="profile"] .dock-companion {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: translate3d(0, 0, 0);
 }
 
 body[data-screen="ai"] .dock-companion {
