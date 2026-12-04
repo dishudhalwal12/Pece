@@ -27,6 +27,7 @@ pub enum Category {
     Shopping,
     Entertainment,
     Bills,
+    Health,
     Other,
     Salary,
     Investment,
@@ -41,6 +42,7 @@ impl Category {
             Self::Shopping => "Shopping",
             Self::Entertainment => "Entertainment",
             Self::Bills => "Bills",
+            Self::Health => "Health",
             Self::Other => "Other",
             Self::Salary => "Salary",
             Self::Investment => "Investment",
@@ -51,11 +53,12 @@ impl Category {
     pub fn from_lossy(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "food" | "dining" | "cafe" | "groceries" => Self::Food,
-            "travel" | "cab" | "commute" | "transport" => Self::Travel,
+            "travel" | "cab" | "commute" | "transport" | "fuel" => Self::Travel,
             "shopping" | "retail" | "ecommerce" => Self::Shopping,
             "entertainment" | "music" | "video" | "streaming" => Self::Entertainment,
             "bills" | "utility" | "utilities" | "broadband" | "subscription" => Self::Bills,
-            "salary" | "income" | "payroll" => Self::Salary,
+            "health" | "medical" | "pharmacy" | "hospital" | "medicine" | "clinic" => Self::Health,
+            "salary" | "income" | "payroll" | "dividend" => Self::Salary,
             "investment" | "sip" | "mutual fund" => Self::Investment,
             "transfer" | "self_transfer" | "self transfer" => Self::Transfer,
             _ => Self::Other,
@@ -214,12 +217,18 @@ pub struct PrivacyStats {
     pub promos_blocked_count: u32,
 }
 
+fn default_preferred_upi_app() -> String {
+    "system".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub actual_bank_balance_paise: i64,
     pub opening_balance_paise: i64,
     pub gemini_api_key: String,
     pub reconciled_month_locked: bool,
+    #[serde(default = "default_preferred_upi_app")]
+    pub preferred_upi_app: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

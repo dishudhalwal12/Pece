@@ -1,5 +1,5 @@
 use crate::parser::{
-    extract_indian_phone_from_vpa, infer_category_and_brand, parse_csv_statement,
+    extract_indian_phone_from_vpa, infer_category_and_brand, parse_statement_document,
     parse_upi_or_sms_alert, parsed_alert_to_transaction, sha256_hex, GuardVerdict,
 };
 use crate::types::{
@@ -719,8 +719,16 @@ impl CopilotState {
     }
 
     pub fn ingest_csv_text(&mut self, csv_text: &str) -> IngestOutcome {
-        let (rows, skipped_noise, malformed) =
-            parse_csv_statement(csv_text, &self.merchant_mappings, &self.reference_now_ist);
+        self.ingest_statement_text(csv_text, "statement.csv")
+    }
+
+    pub fn ingest_statement_text(&mut self, text: &str, filename: &str) -> IngestOutcome {
+        let (rows, skipped_noise, malformed) = parse_statement_document(
+            text,
+            filename,
+            &self.merchant_mappings,
+            &self.reference_now_ist,
+        );
         self.privacy_stats.promos_blocked_count += skipped_noise as u32;
 
         let mut accepted = 0usize;
@@ -729,14 +737,21 @@ impl CopilotState {
         let mut routed_to_inbox = 0usize;
         let mut isolated_investments = 0usize;
         let mut isolated_transfers = 0usize;
+        let mut imported_ids: Vec<String> = Vec::with_capacity(rows.len());
 
         for parsed in rows {
             let kind = parsed.txn_kind;
             let txn =
                 parsed_alert_to_transaction(parsed, TxnSource::Csv, self.transactions.len() + 1);
+            let txn_id = txn.id.clone();
+            if self.has_idempotency_key(&txn.idempotency_key) {
+                deduplicated += 1;
+                continue;
+            }
             let (added, was_dup, was_review) = self.insert_checked_transaction(txn);
             if added {
                 accepted += 1;
+                imported_ids.push(txn_id);
                 if was_dup {
                     flagged_duplicates += 1;
                 }
@@ -754,6 +769,16 @@ impl CopilotState {
             }
         }
 
+        if !imported_ids.is_empty() {
+            self.recalculate_expense_anomaly_baseline(&imported_ids);
+        }
+
+        let label = if filename.to_ascii_lowercase().ends_with(".pdf") {
+            "Statement PDF"
+        } else {
+            "Statement"
+        };
+
         IngestOutcome {
             accepted,
             blocked_otp: 0,
@@ -765,9 +790,57 @@ impl CopilotState {
             isolated_investments,
             isolated_transfers,
             message: format!(
-                "CSV imported: {accepted} added, {routed_to_inbox} inbox, {deduplicated} deduped, {malformed} skipped."
+                "{label} imported: {accepted} added, {routed_to_inbox} inbox, {deduplicated} deduped, {malformed} skipped."
             ),
         }
+    }
+
+    fn recalculate_expense_anomaly_baseline(&mut self, imported_ids: &[String]) {
+        // Compute robust category baselines over EXPENSE items only (excluding each candidate from its own baseline).
+        let expense_snapshot: Vec<(String, &'static str, i64)> = self
+            .transactions
+            .iter()
+            .filter(|t| t.txn_kind == TxnKind::Expense)
+            .map(|t| (t.id.clone(), t.category.as_str(), t.amount_paise))
+            .collect();
+
+        for t in &mut self.transactions {
+            if !imported_ids.iter().any(|id| id == &t.id) {
+                continue;
+            }
+            if t.txn_kind != TxnKind::Expense {
+                t.is_anomaly_flag = false;
+                continue;
+            }
+            let mut peer_vals: Vec<i64> = expense_snapshot
+                .iter()
+                .filter(|(id, cat, _)| id != &t.id && *cat == t.category.as_str())
+                .map(|(_, _, amt)| *amt)
+                .collect();
+            if peer_vals.len() < 3 {
+                // Sparse category fallback: flag only genuinely high outliers (> 3,500 INR)
+                t.is_anomaly_flag = t.amount_paise >= 350_000;
+                continue;
+            }
+            peer_vals.sort_unstable();
+            let n = peer_vals.len();
+            let median = peer_vals[n / 2];
+            let p25 = peer_vals[n / 4];
+            let p75 = peer_vals[((n * 3) / 4).min(n - 1)];
+            let iqr = (p75 - p25).max(10_000);
+            let threshold = ((median as f64) * 2.5)
+                .max(p75 as f64 + 2.0 * (iqr as f64))
+                .max(150_000.0);
+            t.is_anomaly_flag = (t.amount_paise as f64) > threshold;
+        }
+    }
+
+    pub fn set_preferred_upi_app(&mut self, app: &str) {
+        let norm = match app.trim().to_ascii_lowercase().as_str() {
+            "phonepe" | "gpay" | "paytm" | "bhim" => app.trim().to_ascii_lowercase(),
+            _ => "system".to_string(),
+        };
+        self.settings.preferred_upi_app = norm;
     }
 
     pub fn add_manual_transaction(

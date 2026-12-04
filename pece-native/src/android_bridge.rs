@@ -7,6 +7,7 @@ use tauri::{
 use crate::models::{
     AckAlertsRequest, AckAlertsResponse, BoolFlagResponse, LaunchUpiRequest, LaunchUpiResponse,
     NativePlatformInfo, OpenSettingsResponse, PeekAlertsResponse, ScanQrResponse,
+    SyncBankSmsRequest, SyncBankSmsResponse, TriggerHapticRequest, TriggerHapticResponse,
 };
 
 const PLUGIN_IDENTIFIER: &str = "com.pece.nativebridge";
@@ -50,6 +51,12 @@ impl<R: Runtime> PeceNative<R> {
             .map_err(Into::into)
     }
 
+    pub fn open_autostart_settings(&self) -> crate::Result<OpenSettingsResponse> {
+        self.0
+            .run_mobile_plugin("openAutostartSettings", ())
+            .map_err(Into::into)
+    }
+
     pub fn is_battery_optimization_ignored(&self) -> crate::Result<BoolFlagResponse> {
         self.0
             .run_mobile_plugin("isBatteryOptimizationIgnored", ())
@@ -80,6 +87,18 @@ impl<R: Runtime> PeceNative<R> {
     pub fn native_platform_info(&self) -> crate::Result<NativePlatformInfo> {
         self.0
             .run_mobile_plugin("nativePlatformInfo", ())
+            .map_err(Into::into)
+    }
+
+    pub fn sync_bank_sms(&self, req: SyncBankSmsRequest) -> crate::Result<SyncBankSmsResponse> {
+        self.0
+            .run_mobile_plugin("syncBankSms", req)
+            .map_err(Into::into)
+    }
+
+    pub fn trigger_haptic(&self, req: TriggerHapticRequest) -> crate::Result<TriggerHapticResponse> {
+        self.0
+            .run_mobile_plugin("triggerHaptic", req)
             .map_err(Into::into)
     }
 }

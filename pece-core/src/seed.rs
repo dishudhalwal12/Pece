@@ -453,6 +453,7 @@ pub fn default_seed_state() -> CopilotState {
             actual_bank_balance_paise: 13_650_000,
             gemini_api_key: String::new(),
             reconciled_month_locked: false,
+            preferred_upi_app: "system".into(),
         },
         agent_runs: Vec::new(),
     }

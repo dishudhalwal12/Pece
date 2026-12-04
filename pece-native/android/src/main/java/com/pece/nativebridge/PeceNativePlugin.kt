@@ -1,5 +1,6 @@
 package com.pece.nativebridge
 
+import android.Manifest
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ClipData
@@ -11,10 +12,16 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.provider.Settings
+import android.provider.Telephony
 import android.webkit.WebView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
@@ -30,11 +37,22 @@ import org.json.JSONObject
 @InvokeArg
 internal class LaunchUpiArgs {
     lateinit var uri: String
+    var preferredApp: String? = null
 }
 
 @InvokeArg
 internal class AckAlertsArgs {
     var alertIds: List<String> = emptyList()
+}
+
+@InvokeArg
+internal class SyncSmsArgs {
+    var days: Int = 30
+}
+
+@InvokeArg
+internal class TriggerHapticArgs {
+    var style: String = "light"
 }
 
 @TauriPlugin
@@ -131,6 +149,23 @@ class PeceNativePlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
+    companion object {
+        private const val REQ_READ_SMS = 4401
+
+        private val PREFERRED_UPI_PACKAGES = mapOf(
+            "phonepe" to "com.phonepe.app",
+            "gpay" to "com.google.android.apps.nbu.paisa.user",
+            "paytm" to "net.one97.paytm",
+            "bhim" to "in.org.npci.upiapp"
+        )
+    }
+
+    private fun resolvePreferredPackage(pm: PackageManager, preferredApp: String?): String? {
+        val key = preferredApp?.trim()?.lowercase().orEmpty()
+        val pkg = PREFERRED_UPI_PACKAGES[key] ?: return null
+        return if (pm.getLaunchIntentForPackage(pkg) != null) pkg else null
+    }
+
     @Command
     fun launchUpiIntent(invoke: Invoke) {
         val args = invoke.parseArgs(LaunchUpiArgs::class.java)
@@ -138,15 +173,22 @@ class PeceNativePlugin(private val activity: Activity) : Plugin(activity) {
         val parsedUri = Uri.parse(args.uri)
         val viewIntent = Intent(Intent.ACTION_VIEW, parsedUri)
         val pm = targetActivity.packageManager
-        val handlers = pm.queryIntentActivities(viewIntent, PackageManager.MATCH_DEFAULT_ONLY)
+        val preferredPkg = resolvePreferredPackage(pm, args.preferredApp)
 
-        if (handlers.isEmpty() && viewIntent.resolveActivity(pm) == null) {
-            val res = JSObject()
-            res.put("launched", false)
-            res.put("mode", "no_upi_app")
-            res.put("error", "No UPI app installed on this device")
-            invoke.resolve(res)
-            return
+        val directPkg = preferredPkg?.takeIf { pkg ->
+            Intent(Intent.ACTION_VIEW, parsedUri).apply { setPackage(pkg) }.resolveActivity(pm) != null
+        }
+
+        if (directPkg == null) {
+            val handlers = pm.queryIntentActivities(viewIntent, PackageManager.MATCH_DEFAULT_ONLY)
+            if (handlers.isEmpty() && viewIntent.resolveActivity(pm) == null) {
+                val res = JSObject()
+                res.put("launched", false)
+                res.put("mode", "no_upi_app")
+                res.put("error", "No UPI app installed on this device")
+                invoke.resolve(res)
+                return
+            }
         }
 
         targetActivity.runOnUiThread {
@@ -161,11 +203,18 @@ class PeceNativePlugin(private val activity: Activity) : Plugin(activity) {
             }
             try {
                 lastUpiLaunchMs = System.currentTimeMillis()
-                val chooser = Intent.createChooser(viewIntent, "Pay with UPI app")
-                targetActivity.startActivity(chooser)
+                val mode = if (directPkg != null) {
+                    viewIntent.setPackage(directPkg)
+                    targetActivity.startActivity(viewIntent)
+                    "direct:$directPkg"
+                } else {
+                    val chooser = Intent.createChooser(viewIntent, "Pay with UPI app")
+                    targetActivity.startActivity(chooser)
+                    "android_chooser"
+                }
                 val res = JSObject()
                 res.put("launched", true)
-                res.put("mode", "android_intent")
+                res.put("mode", mode)
                 if (pa.isNotEmpty()) {
                     res.put("copiedVpa", pa)
                 }
@@ -280,6 +329,225 @@ class PeceNativePlugin(private val activity: Activity) : Plugin(activity) {
         res.put("batteryOptimizationIgnored", isBatteryUnrestricted())
         res.put("serviceConnected", prefs.getBoolean(PeceAlertBuffer.KEY_SERVICE_CONNECTED, false))
         res.put("pendingAlertCount", PeceAlertBuffer.count(activity))
+        invoke.resolve(res)
+    }
+
+    @Command
+    fun openAutostartSettings(invoke: Invoke) {
+        val targetActivity = presentingActivity(invoke) ?: activity
+        val candidates = listOf(
+            Intent().setComponent(
+                ComponentName(
+                    "com.miui.securitycenter",
+                    "com.miui.permcenter.autostart.AutoStartManagementActivity"
+                )
+            ),
+            Intent("miui.intent.action.OP_AUTO_START").addCategory(Intent.CATEGORY_DEFAULT),
+            Intent().setComponent(
+                ComponentName(
+                    "com.coloros.safecenter",
+                    "com.coloros.safecenter.permission.startup.StartupAppListActivity"
+                )
+            ),
+            Intent().setComponent(
+                ComponentName(
+                    "com.oplus.safecenter",
+                    "com.oplus.safecenter.permission.startup.StartupAppListActivity"
+                )
+            ),
+            Intent().setComponent(
+                ComponentName(
+                    "com.iqoo.secure",
+                    "com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity"
+                )
+            ),
+            Intent().setComponent(
+                ComponentName(
+                    "com.vivo.permissionmanager",
+                    "com.vivo.permissionmanager.activity.BgStartUpManagerActivity"
+                )
+            ),
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.parse("package:${targetActivity.packageName}")
+            }
+        )
+        var launched = false
+        for (intent in candidates) {
+            try {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (intent.resolveActivity(targetActivity.packageManager) != null) {
+                    targetActivity.startActivity(intent)
+                    launched = true
+                    break
+                }
+            } catch (_: Exception) {
+            }
+        }
+        val res = JSObject()
+        res.put("opened", launched)
+        invoke.resolve(res)
+    }
+
+    @Command
+    fun syncBankSms(invoke: Invoke) {
+        val args = invoke.parseArgs(SyncSmsArgs::class.java)
+        val targetActivity = presentingActivity(invoke) ?: activity
+        val granted = ContextCompat.checkSelfPermission(
+            targetActivity,
+            Manifest.permission.READ_SMS
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (!granted) {
+            targetActivity.runOnUiThread {
+                ActivityCompat.requestPermissions(
+                    targetActivity,
+                    arrayOf(Manifest.permission.READ_SMS),
+                    REQ_READ_SMS
+                )
+            }
+            val res = JSObject()
+            res.put("granted", false)
+            res.put("permissionRequested", true)
+            res.put("alerts", JSArray())
+            res.put("scannedCount", 0)
+            invoke.resolve(res)
+            return
+        }
+
+        val lookbackDays = args.days.coerceIn(1, 90)
+        val cutoffMs = System.currentTimeMillis() - lookbackDays * 86_400_000L
+        val alerts = JSArray()
+        var scannedCount = 0
+
+        try {
+            val projection = arrayOf(
+                Telephony.Sms.ADDRESS,
+                Telephony.Sms.BODY,
+                Telephony.Sms.DATE
+            )
+            val cursor = targetActivity.contentResolver.query(
+                Telephony.Sms.Inbox.CONTENT_URI,
+                projection,
+                "${Telephony.Sms.DATE} >= ?",
+                arrayOf(cutoffMs.toString()),
+                "${Telephony.Sms.DATE} DESC"
+            )
+            cursor?.use { c ->
+                val addrIdx = c.getColumnIndex(Telephony.Sms.ADDRESS)
+                val bodyIdx = c.getColumnIndex(Telephony.Sms.BODY)
+                val dateIdx = c.getColumnIndex(Telephony.Sms.DATE)
+                while (c.moveToNext() && scannedCount < 450) {
+                    scannedCount += 1
+                    val sender = if (addrIdx >= 0) c.getString(addrIdx)?.trim().orEmpty() else ""
+                    val body = if (bodyIdx >= 0) c.getString(bodyIdx)?.trim().orEmpty() else ""
+                    val msgMs = if (dateIdx >= 0) c.getLong(dateIdx) else System.currentTimeMillis()
+
+                    if (!PeceNotificationListenerService.isAuthenticBankSmsInboxMessage(sender, body)) {
+                        continue
+                    }
+                    val alertId = PeceNotificationListenerService.sha256Short(
+                        "sms|$msgMs|$sender|$body"
+                    )
+                    val obj = JSObject()
+                    obj.put("alertId", alertId)
+                    obj.put("title", sender)
+                    obj.put("body", body)
+                    obj.put("rawText", if (sender.isNotEmpty()) "$sender · $body" else body)
+                    obj.put("sourceApp", "Bank SMS")
+                    obj.put("packageName", "android.sms")
+                    obj.put("timestamp", PeceNotificationListenerService.formatIstIso(msgMs))
+                    alerts.put(obj)
+                }
+            }
+            val res = JSObject()
+            res.put("granted", true)
+            res.put("permissionRequested", false)
+            res.put("alerts", alerts)
+            res.put("scannedCount", scannedCount)
+            invoke.resolve(res)
+        } catch (e: Exception) {
+            val res = JSObject()
+            res.put("granted", true)
+            res.put("permissionRequested", false)
+            res.put("alerts", JSArray())
+            res.put("scannedCount", scannedCount)
+            res.put("error", e.localizedMessage ?: "Unable to query SMS inbox")
+            invoke.resolve(res)
+        }
+    }
+
+    @Command
+    fun triggerHaptic(invoke: Invoke) {
+        val args = invoke.parseArgs(TriggerHapticArgs::class.java)
+        val style = args.style.trim().lowercase()
+        val vibrator: Vibrator? = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = activity.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                vm?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                activity.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            }
+        } catch (_: Exception) {
+            null
+        }
+
+        if (vibrator == null || !vibrator.hasVibrator()) {
+            val res = JSObject()
+            res.put("triggered", false)
+            invoke.resolve(res)
+            return
+        }
+
+        val manufacturer = Build.MANUFACTURER.lowercase()
+        val oemMutesPredefined = manufacturer.contains("xiaomi") ||
+            manufacturer.contains("redmi") ||
+            manufacturer.contains("poco") ||
+            manufacturer.contains("oppo") ||
+            manufacturer.contains("realme") ||
+            manufacturer.contains("vivo") ||
+            manufacturer.contains("oneplus")
+
+        var triggered = false
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                style == "click" &&
+                !oemMutesPredefined
+            ) {
+                vibrator.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK))
+                triggered = true
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val (durationMs, amplitude) = when (style) {
+                    "medium", "heavy" -> 20L to 160
+                    "selection" -> 12L to 95
+                    else -> 12L to 95
+                }
+                val resolvedAmp = if (vibrator.hasAmplitudeControl()) {
+                    amplitude
+                } else {
+                    VibrationEffect.DEFAULT_AMPLITUDE
+                }
+                vibrator.vibrate(VibrationEffect.createOneShot(durationMs, resolvedAmp))
+                triggered = true
+            } else {
+                @Suppress("DEPRECATION")
+                vibrator.vibrate(if (style == "medium" || style == "heavy") 20L else 12L)
+                triggered = true
+            }
+        } catch (_: Exception) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    vibrator.vibrate(
+                        VibrationEffect.createOneShot(12L, VibrationEffect.DEFAULT_AMPLITUDE)
+                    )
+                    triggered = true
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        val res = JSObject()
+        res.put("triggered", triggered)
         invoke.resolve(res)
     }
 }

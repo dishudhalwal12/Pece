@@ -128,7 +128,8 @@ impl Database {
                 actual_bank_balance_paise INTEGER NOT NULL DEFAULT 0,
                 opening_balance_paise INTEGER NOT NULL DEFAULT 0,
                 gemini_api_key TEXT NOT NULL DEFAULT '',
-                reconciled_month_locked INTEGER NOT NULL DEFAULT 0
+                reconciled_month_locked INTEGER NOT NULL DEFAULT 0,
+                preferred_upi_app TEXT NOT NULL DEFAULT 'system'
             );
 
             CREATE TABLE IF NOT EXISTS agent_runs (
@@ -146,6 +147,10 @@ impl Database {
         let _ = self
             .conn
             .execute("ALTER TABLE transactions ADD COLUMN utr TEXT NOT NULL DEFAULT ''", []);
+        let _ = self.conn.execute(
+            "ALTER TABLE settings ADD COLUMN preferred_upi_app TEXT NOT NULL DEFAULT 'system'",
+            [],
+        );
         Ok(())
     }
 
@@ -162,7 +167,7 @@ impl Database {
 
     pub fn load_state(&self) -> SqlResult<CopilotState> {
         let (reference_now_ist, settings) = self.conn.query_row(
-            "SELECT reference_now_ist, actual_bank_balance_paise, opening_balance_paise, gemini_api_key, reconciled_month_locked FROM settings WHERE id = 1",
+            "SELECT reference_now_ist, actual_bank_balance_paise, opening_balance_paise, gemini_api_key, reconciled_month_locked, preferred_upi_app FROM settings WHERE id = 1",
             [],
             |r| {
                 let ref_now: String = r.get(0)?;
@@ -171,6 +176,7 @@ impl Database {
                     opening_balance_paise: r.get(2)?,
                     gemini_api_key: r.get(3)?,
                     reconciled_month_locked: r.get::<_, i64>(4)? != 0,
+                    preferred_upi_app: r.get::<_, String>(5).unwrap_or_else(|_| "system".into()),
                 };
                 Ok((ref_now, st))
             },
@@ -366,13 +372,14 @@ impl Database {
         tx.execute("DELETE FROM agent_runs", [])?;
 
         tx.execute(
-            "INSERT OR REPLACE INTO settings (id, reference_now_ist, actual_bank_balance_paise, opening_balance_paise, gemini_api_key, reconciled_month_locked) VALUES (1, ?1, ?2, ?3, ?4, ?5)",
+            "INSERT OR REPLACE INTO settings (id, reference_now_ist, actual_bank_balance_paise, opening_balance_paise, gemini_api_key, reconciled_month_locked, preferred_upi_app) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 state.reference_now_ist,
                 state.settings.actual_bank_balance_paise,
                 state.settings.opening_balance_paise,
                 state.settings.gemini_api_key,
                 i64::from(state.settings.reconciled_month_locked),
+                state.settings.preferred_upi_app,
             ],
         )?;
 

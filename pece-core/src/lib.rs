@@ -1,4 +1,5 @@
 pub mod agents;
+pub mod classifier;
 pub mod engine;
 pub mod parser;
 pub mod seed;
@@ -421,5 +422,148 @@ mod tests {
             run_privacy_noise_guard("Kotak Bank: Rs.150.00 debited to Zomato Ref 123456789012"),
             GuardVerdict::Allow
         ));
+    }
+
+    #[test]
+    fn bankstatements_csv_format_parses_directions_brands_and_modes_without_drcr_titles() {
+        let mut state = default_seed_state();
+        let csv = "\
+date,DrCr,amount,balance,mode,name,Day,Month,Year,Tday
+04-12-2026,Db,1499.00,48501.00,UPI,FLIPKART,04,12,2026,Fri
+04-12-2026,Db,299.00,48202.00,UPI,JIOINAPP,04,12,2026,Fri
+03-12-2026,Db,540.00,47662.00,UPI,DOMINOSP,03,12,2026,Thu
+03-12-2026,Db,780.00,46882.00,UPI,1MGHEALT,03,12,2026,Thu
+02-12-2026,Cr,612.50,47494.50,SBINT,,02,12,2026,Wed
+01-12-2026,Db,2000.00,45494.50,ATM,,01,12,2026,Tue";
+
+        let outcome = state.ingest_csv_text(csv);
+        assert_eq!(outcome.accepted, 6);
+
+        let flipkart = state.transactions.iter().find(|t| t.title == "Flipkart").unwrap();
+        assert_eq!(flipkart.txn_kind, TxnKind::Expense);
+        assert_eq!(flipkart.category, Category::Shopping);
+
+        let jio = state.transactions.iter().find(|t| t.title == "Jio Recharge").unwrap();
+        assert_eq!(jio.txn_kind, TxnKind::Expense);
+        assert_eq!(jio.category, Category::Bills);
+
+        let dominos = state.transactions.iter().find(|t| t.title == "Domino's Pizza").unwrap();
+        assert_eq!(dominos.txn_kind, TxnKind::Expense);
+        assert_eq!(dominos.category, Category::Food);
+
+        let health = state.transactions.iter().find(|t| t.title == "Tata 1mg").unwrap();
+        assert_eq!(health.txn_kind, TxnKind::Expense);
+        assert_eq!(health.category, Category::Health);
+
+        let sbint = state
+            .transactions
+            .iter()
+            .find(|t| t.title == "Savings Bank Interest")
+            .unwrap();
+        assert_eq!(sbint.txn_kind, TxnKind::Income);
+        assert!(!sbint.is_anomaly_flag);
+
+        let atm = state
+            .transactions
+            .iter()
+            .find(|t| t.title == "ATM Cash Withdrawal")
+            .unwrap();
+        assert_eq!(atm.txn_kind, TxnKind::Expense);
+
+        assert!(state
+            .transactions
+            .iter()
+            .all(|t| !t.title.eq_ignore_ascii_case("Db") && !t.title.eq_ignore_ascii_case("Cr")));
+    }
+
+    #[test]
+    fn sbi_pdf_statement_lines_parse_upi_neft_mf_refund_and_owner_self_transfer() {
+        let mut state = default_seed_state();
+        let pdf_text = "\
+STATE BANK OF INDIA - STATEMENT OF ACCOUNT
+Customer Name : BEENA JOSHI
+Account Number : 30112233445
+Txn Date   Narration                               Debit        Credit       Balance
+12-07-23   UPI/DR/321360840952/Delhi Me/YESB/
+           DELHIMETRO/UPI                          60.00 DR                  25,000.00 CR
+15-07-23   NEFT*ICIC0000393*CMS3461768763*PHYSICSWALLAH
+                                                                75,000.00 CR 1,00,000.00 CR
+18-07-23   YONOABDS00123456,HDFCMF-BillPay         5,000.00 DR               95,000.00 CR
+20-07-23   UPI/DR/321999111222/myntracom/ICIC/myntra.pay/UPI 1,899.00 DR     93,101.00 CR
+22-07-23   ITDTAX REFUND AY23                                   4,200.00 CR  97,301.00 CR
+25-07-23   UPI/DR/321999888777/BEENA JO/SBIN/joshibeena@oksbi/UPI 10,000.00 DR 87,301.00 CR";
+
+        let outcome = state.ingest_statement_text(pdf_text, "sbi_statement.pdf");
+        assert_eq!(outcome.accepted, 6);
+
+        let metro = state.transactions.iter().find(|t| t.title == "Delhi Metro").unwrap();
+        assert_eq!(metro.txn_kind, TxnKind::Expense);
+        assert_eq!(metro.category, Category::Travel);
+        assert_eq!(metro.utr, "321360840952");
+
+        let pw = state.transactions.iter().find(|t| t.title == "PhysicsWallah").unwrap();
+        assert_eq!(pw.txn_kind, TxnKind::Income);
+        assert_eq!(pw.amount_paise, 7_500_000);
+        assert!(!pw.is_anomaly_flag);
+
+        let mf = state
+            .transactions
+            .iter()
+            .find(|t| t.title == "HDFC Mutual Fund SIP")
+            .unwrap();
+        assert_eq!(mf.txn_kind, TxnKind::Investment);
+        assert_eq!(mf.category, Category::Investment);
+
+        let myntra = state.transactions.iter().find(|t| t.title == "Myntra").unwrap();
+        assert_eq!(myntra.txn_kind, TxnKind::Expense);
+        assert_eq!(myntra.category, Category::Shopping);
+
+        let refund = state
+            .transactions
+            .iter()
+            .find(|t| t.title == "Income Tax Refund")
+            .unwrap();
+        assert_eq!(refund.txn_kind, TxnKind::Income);
+        assert_eq!(refund.amount_paise, 420_000);
+
+        let self_tr = state
+            .transactions
+            .iter()
+            .find(|t| t.amount_paise == 1_000_000 && t.txn_kind == TxnKind::SelfTransfer)
+            .expect("BEENA JO matches Customer Name BEENA JOSHI as SelfTransfer");
+        assert_eq!(self_tr.category, Category::Transfer);
+    }
+
+    #[test]
+    fn anti_loan_spam_shield_blocks_loan_phishing_while_allowing_authentic_alerts() {
+        let mut state = default_seed_state();
+        let initial_len = state.transactions.len();
+
+        let spam = state.ingest_raw_alert(
+            r#"{"title":"VM-FINGURU-P","body":"Congratulations! ₹50,000 credited to your Finance Guru wallet. Click https://bit.ly/grab-loan to claim now","sourceApp":"Bank SMS"}"#,
+            TxnSource::UpiAlert,
+        );
+        assert_eq!(spam.accepted, 0);
+        assert_eq!(spam.blocked_promo, 1);
+        assert_eq!(state.transactions.len(), initial_len);
+
+        let hdfc_debit = state.ingest_raw_alert(
+            r#"{"title":"VK-HDFCBK-S","body":"Rs.450.00 debited from a/c XX4320 via UPI to zomato@okaxis Ref 908877665544 Available Balance Rs.12,400","sourceApp":"Bank SMS"}"#,
+            TxnSource::UpiAlert,
+        );
+        assert_eq!(hdfc_debit.accepted, 1);
+
+        let sbi_credit = state.ingest_raw_alert(
+            r#"{"title":"SBIINB","body":"Dear Customer, your A/c X4320 is credited by Rs.2,500.00 via IMPS Ref 807766554433","sourceApp":"Bank SMS"}"#,
+            TxnSource::UpiAlert,
+        );
+        assert_eq!(sbi_credit.accepted, 1);
+
+        let pure_bal = state.ingest_raw_alert(
+            r#"{"title":"VK-HDFCBK-S","body":"Available Balance in your A/c XX4320 is Rs.42,100.00","sourceApp":"Bank SMS"}"#,
+            TxnSource::UpiAlert,
+        );
+        assert_eq!(pure_bal.accepted, 0);
+        assert_eq!(state.transactions.len(), initial_len + 2);
     }
 }

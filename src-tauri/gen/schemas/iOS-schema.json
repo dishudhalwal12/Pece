@@ -2349,10 +2349,10 @@
           "markdownDescription": "Denies the vibrate command without any pre-configured scope."
         },
         {
-          "description": "Default permissions for the Pece native mobile bridge.\n#### This default permission set includes:\n\n- `allow-scan-upi-qr`\n- `allow-launch-upi-intent`\n- `allow-is-notification-access-enabled`\n- `allow-open-notification-access-settings`\n- `allow-open-app-info-settings`\n- `allow-is-battery-optimization-ignored`\n- `allow-request-battery-optimization`\n- `allow-peek-pending-native-alerts`\n- `allow-ack-pending-native-alerts`\n- `allow-native-platform-info`",
+          "description": "Default permissions for the Pece native mobile bridge.\n#### This default permission set includes:\n\n- `allow-scan-upi-qr`\n- `allow-launch-upi-intent`\n- `allow-is-notification-access-enabled`\n- `allow-open-notification-access-settings`\n- `allow-open-app-info-settings`\n- `allow-open-autostart-settings`\n- `allow-is-battery-optimization-ignored`\n- `allow-request-battery-optimization`\n- `allow-peek-pending-native-alerts`\n- `allow-ack-pending-native-alerts`\n- `allow-native-platform-info`\n- `allow-sync-bank-sms`\n- `allow-trigger-haptic`",
           "type": "string",
           "const": "pece-native:default",
-          "markdownDescription": "Default permissions for the Pece native mobile bridge.\n#### This default permission set includes:\n\n- `allow-scan-upi-qr`\n- `allow-launch-upi-intent`\n- `allow-is-notification-access-enabled`\n- `allow-open-notification-access-settings`\n- `allow-open-app-info-settings`\n- `allow-is-battery-optimization-ignored`\n- `allow-request-battery-optimization`\n- `allow-peek-pending-native-alerts`\n- `allow-ack-pending-native-alerts`\n- `allow-native-platform-info`"
+          "markdownDescription": "Default permissions for the Pece native mobile bridge.\n#### This default permission set includes:\n\n- `allow-scan-upi-qr`\n- `allow-launch-upi-intent`\n- `allow-is-notification-access-enabled`\n- `allow-open-notification-access-settings`\n- `allow-open-app-info-settings`\n- `allow-open-autostart-settings`\n- `allow-is-battery-optimization-ignored`\n- `allow-request-battery-optimization`\n- `allow-peek-pending-native-alerts`\n- `allow-ack-pending-native-alerts`\n- `allow-native-platform-info`\n- `allow-sync-bank-sms`\n- `allow-trigger-haptic`"
         },
         {
           "description": "Enables the ack_pending_native_alerts command without any pre-configured scope.",
@@ -2397,6 +2397,12 @@
           "markdownDescription": "Enables the open_app_info_settings command without any pre-configured scope."
         },
         {
+          "description": "Enables the open_autostart_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "pece-native:allow-open-autostart-settings",
+          "markdownDescription": "Enables the open_autostart_settings command without any pre-configured scope."
+        },
+        {
           "description": "Enables the open_notification_access_settings command without any pre-configured scope.",
           "type": "string",
           "const": "pece-native:allow-open-notification-access-settings",
@@ -2419,6 +2425,18 @@
           "type": "string",
           "const": "pece-native:allow-scan-upi-qr",
           "markdownDescription": "Enables the scan_upi_qr command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the sync_bank_sms command without any pre-configured scope.",
+          "type": "string",
+          "const": "pece-native:allow-sync-bank-sms",
+          "markdownDescription": "Enables the sync_bank_sms command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the trigger_haptic command without any pre-configured scope.",
+          "type": "string",
+          "const": "pece-native:allow-trigger-haptic",
+          "markdownDescription": "Enables the trigger_haptic command without any pre-configured scope."
         },
         {
           "description": "Denies the ack_pending_native_alerts command without any pre-configured scope.",
@@ -2463,6 +2481,12 @@
           "markdownDescription": "Denies the open_app_info_settings command without any pre-configured scope."
         },
         {
+          "description": "Denies the open_autostart_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "pece-native:deny-open-autostart-settings",
+          "markdownDescription": "Denies the open_autostart_settings command without any pre-configured scope."
+        },
+        {
           "description": "Denies the open_notification_access_settings command without any pre-configured scope.",
           "type": "string",
           "const": "pece-native:deny-open-notification-access-settings",
@@ -2485,6 +2509,18 @@
           "type": "string",
           "const": "pece-native:deny-scan-upi-qr",
           "markdownDescription": "Denies the scan_upi_qr command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the sync_bank_sms command without any pre-configured scope.",
+          "type": "string",
+          "const": "pece-native:deny-sync-bank-sms",
+          "markdownDescription": "Denies the sync_bank_sms command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the trigger_haptic command without any pre-configured scope.",
+          "type": "string",
+          "const": "pece-native:deny-trigger-haptic",
+          "markdownDescription": "Denies the trigger_haptic command without any pre-configured scope."
         }
       ]
     },

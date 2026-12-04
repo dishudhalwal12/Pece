@@ -46,6 +46,7 @@ struct SheetState {
     last_y: f64,
     last_t: f64,
     velocity_y: f64,
+    start_x: f64,
     start_p: f64,
     start_overscroll: f64,
     full_h: f64,
@@ -64,6 +65,7 @@ impl SheetState {
             last_y: 0.0,
             last_t: 0.0,
             velocity_y: 0.0,
+            start_x: 0.0,
             start_p: 1.0,
             start_overscroll: 0.0,
             full_h: if name == "wallet" { 335.0 } else { 446.0 },
@@ -77,9 +79,48 @@ thread_local! {
     static WALLET_SHEET: Rc<RefCell<SheetState>> = Rc::new(RefCell::new(SheetState::new("wallet")));
     static ACTIVITY_SHEET: Rc<RefCell<SheetState>> = Rc::new(RefCell::new(SheetState::new("activity")));
     static PROFILE_SHEET: Rc<RefCell<SheetState>> = Rc::new(RefCell::new(SheetState::new("profile")));
+    static TAB_SWIPE: RefCell<TabSwipeState> = RefCell::new(TabSwipeState::new());
     static AI_RUN_GENERATION: Cell<u32> = const { Cell::new(0) };
     static PENDING_DRAG_FRAME: Cell<Option<(&'static str, f64)>> = const { Cell::new(None) };
     static DRAG_RAF_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static TAB_SWIPE_RAF_ACTIVE: Cell<bool> = const { Cell::new(false) };
+}
+
+const TAB_ORDER: [&str; 4] = ["wallet", "activity", "profile", "ai"];
+
+#[derive(Clone)]
+struct TabSwipeState {
+    tracking: bool,
+    active: bool,
+    cancelled_by_vertical: bool,
+    from_screen: &'static str,
+    neighbor: Option<&'static str>,
+    start_x: f64,
+    start_y: f64,
+    last_x: f64,
+    last_t: f64,
+    vx: f64,
+    dx: f64,
+    pending_x: Option<f64>,
+}
+
+impl TabSwipeState {
+    const fn new() -> Self {
+        Self {
+            tracking: false,
+            active: false,
+            cancelled_by_vertical: false,
+            from_screen: "wallet",
+            neighbor: None,
+            start_x: 0.0,
+            start_y: 0.0,
+            last_x: 0.0,
+            last_t: 0.0,
+            vx: 0.0,
+            dx: 0.0,
+            pending_x: None,
+        }
+    }
 }
 
 #[wasm_bindgen]
@@ -102,6 +143,7 @@ pub fn start() {
     CURRENT_SCREEN.with(|cur| *cur.borrow_mut() = initial.clone());
 
     wire_navigation();
+    wire_tab_swipe();
     wire_wallet_actions();
     wire_copilot_hub();
     wire_ai();
@@ -295,7 +337,18 @@ fn fallback_vibrate(ms: f64) {
     }
 }
 
+fn is_android_ua() -> bool {
+    window()
+        .and_then(|w| w.navigator().user_agent().ok())
+        .map(|ua| ua.contains("Android"))
+        .unwrap_or(false)
+}
+
 pub(crate) fn haptic_impact(style: &str) {
+    if store::has_tauri_internals() && is_android_ua() {
+        store::trigger_native_android_haptic(style);
+        return;
+    }
     let payload = js_sys::Object::new();
     let _ = js_sys::Reflect::set(
         &payload,
@@ -312,6 +365,10 @@ pub(crate) fn haptic_impact(style: &str) {
 }
 
 pub(crate) fn haptic_selection() {
+    if store::has_tauri_internals() && is_android_ua() {
+        store::trigger_native_android_haptic("selection");
+        return;
+    }
     let payload = js_sys::Object::new();
     if !invoke_tauri("plugin:haptics|selection_feedback", payload.as_ref()) {
         fallback_vibrate(5.0);
@@ -429,9 +486,17 @@ fn clear_transition_classes(section: &Element) {
         "is-pop-enter",
         "is-pop-exit",
         "is-under-slide",
+        "is-tab-dragging",
+        "is-tab-exit-under",
+        "is-tab-enter-top",
+        "is-tab-exit-top",
+        "is-tab-enter-under",
+        "is-tab-settling",
     ] {
         set_class(section, cls, false);
     }
+    remove_style_prop(section, "transform");
+    remove_style_prop(section, "--swipe-scrim");
 }
 
 fn close_popovers() {
@@ -585,6 +650,377 @@ fn wire_navigation() {
             if screen == "ai" && (is_ai_chip || already_ai) {
                 schedule(60, focus_ai);
             }
+        });
+    }
+}
+
+fn current_screen_static() -> &'static str {
+    CURRENT_SCREEN.with(|c| match c.borrow().as_str() {
+        "activity" => "activity",
+        "profile" => "profile",
+        "ai" => "ai",
+        _ => "wallet",
+    })
+}
+
+fn viewport_width_px() -> f64 {
+    query("#app")
+        .map(|el| el.get_bounding_client_rect().width())
+        .filter(|w| *w >= 280.0)
+        .unwrap_or(390.0)
+}
+
+fn is_any_sheet_dragging() -> bool {
+    WALLET_SHEET.with(|s| s.borrow().dragging)
+        || ACTIVITY_SHEET.with(|s| s.borrow().dragging)
+        || PROFILE_SHEET.with(|s| s.borrow().dragging)
+}
+
+fn is_tab_swipe_blocked_target(target: &Element) -> bool {
+    if query("#bottom-sheet.is-open").is_some() {
+        return true;
+    }
+    target
+        .closest(".pill-strip, .sheet-tabs, .filter-menu, .activity-search, .dock, input, textarea, select, [data-no-tab-swipe]")
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+fn render_tab_swipe_pose(from: &'static str, dx: f64, settle: bool) -> Option<&'static str> {
+    let idx = screen_index(from);
+    let vw = viewport_width_px();
+    let neighbor = if dx < 0.0 {
+        TAB_ORDER.get((idx + 1) as usize).copied()
+    } else if dx > 0.0 && idx > 0 {
+        TAB_ORDER.get((idx - 1) as usize).copied()
+    } else {
+        None
+    };
+
+    for section in query_all(".screen") {
+        let s_name = data(&section, "screen");
+        let is_from = s_name.as_deref() == Some(from);
+        let is_neigh = neighbor.is_some() && s_name.as_deref() == neighbor;
+        if !is_from && !is_neigh {
+            clear_transition_classes(&section);
+            set_class(&section, "is-active", false);
+            let _ = section.set_attribute("aria-hidden", "true");
+        }
+    }
+
+    let from_el = screen_element(from)?;
+    clear_transition_classes(&from_el);
+    set_class(&from_el, "is-active", false);
+
+    match neighbor {
+        None => {
+            let clamped = (dx * 0.28).clamp(-96.0, 96.0);
+            set_class(&from_el, "is-tab-dragging", true);
+            set_class(&from_el, "is-tab-settling", settle);
+            set_style_prop(&from_el, "transform", &format!("translate3d({clamped:.2}px, 0, 0)"));
+            let _ = from_el.set_attribute("aria-hidden", "false");
+            None
+        }
+        Some(n_name) => {
+            let n_el = screen_element(n_name)?;
+            clear_transition_classes(&n_el);
+            set_class(&n_el, "is-active", false);
+            let _ = n_el.set_attribute("aria-hidden", "false");
+            let _ = from_el.set_attribute("aria-hidden", "false");
+
+            if dx < 0.0 {
+                // Pushing forward into next tab
+                let prog = (-dx / vw).clamp(0.0, 1.0);
+                let out_pct = -prog * 24.0;
+                let in_px = (1.0 - prog) * vw;
+                set_class(&from_el, "is-tab-exit-under", true);
+                set_class(&n_el, "is-tab-enter-top", true);
+                set_class(&from_el, "is-tab-settling", settle);
+                set_class(&n_el, "is-tab-settling", settle);
+                set_style_prop(&from_el, "transform", &format!("translate3d({out_pct:.2}%, 0, 0)"));
+                set_style_prop(&from_el, "--swipe-scrim", &format!("{prog:.3}"));
+                set_style_prop(&n_el, "transform", &format!("translate3d({in_px:.2}px, 0, 0)"));
+            } else {
+                // Popping backward into previous tab
+                let prog = (dx / vw).clamp(0.0, 1.0);
+                let out_px = prog * vw;
+                let in_pct = -(1.0 - prog) * 24.0;
+                let scrim = 1.0 - prog;
+                set_class(&from_el, "is-tab-exit-top", true);
+                set_class(&n_el, "is-tab-enter-under", true);
+                set_class(&from_el, "is-tab-settling", settle);
+                set_class(&n_el, "is-tab-settling", settle);
+                set_style_prop(&from_el, "transform", &format!("translate3d({out_px:.2}px, 0, 0)"));
+                set_style_prop(&n_el, "transform", &format!("translate3d({in_pct:.2}%, 0, 0)"));
+                set_style_prop(&n_el, "--swipe-scrim", &format!("{scrim:.3}"));
+            }
+            Some(n_name)
+        }
+    }
+}
+
+fn step_tab_swipe(client_x: f64) {
+    let (active, from_screen, dx) = TAB_SWIPE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if !st.active {
+            return (false, st.from_screen, 0.0);
+        }
+        let now = now_ms();
+        let dt = (now - st.last_t).max(1.0);
+        st.vx = (client_x - st.last_x) / dt;
+        st.last_x = client_x;
+        st.last_t = now;
+        st.dx = client_x - st.start_x;
+        (true, st.from_screen, st.dx)
+    });
+    if !active {
+        return;
+    }
+    let neighbor = render_tab_swipe_pose(from_screen, dx, false);
+    TAB_SWIPE.with(|cell| cell.borrow_mut().neighbor = neighbor);
+}
+
+fn end_tab_swipe() {
+    let pending_x = TAB_SWIPE.with(|cell| cell.borrow_mut().pending_x.take());
+    if let Some(px) = pending_x {
+        step_tab_swipe(px);
+    }
+    let st = TAB_SWIPE.with(|cell| {
+        let prev = cell.borrow().clone();
+        *cell.borrow_mut() = TabSwipeState::new();
+        prev
+    });
+    if !st.active {
+        return;
+    }
+
+    let vw = viewport_width_px();
+    let idx = screen_index(st.from_screen);
+    let neighbor = st.neighbor.or_else(|| {
+        if st.dx < 0.0 {
+            TAB_ORDER.get((idx + 1) as usize).copied()
+        } else if st.dx > 0.0 && idx > 0 {
+            TAB_ORDER.get((idx - 1) as usize).copied()
+        } else {
+            None
+        }
+    });
+
+    let same_dir_fast = if st.dx < 0.0 {
+        st.vx < -0.35
+    } else {
+        st.vx > 0.35
+    };
+    let commit = neighbor.is_some() && (st.dx.abs() >= vw * 0.28 || (st.dx.abs() >= 36.0 && same_dir_fast));
+
+    let target_dx = if commit {
+        if st.dx < 0.0 { -vw } else { vw }
+    } else {
+        0.0
+    };
+
+    let settled_target = if commit {
+        neighbor.unwrap_or(st.from_screen)
+    } else {
+        st.from_screen
+    };
+
+    if commit {
+        CURRENT_SCREEN.with(|cur| *cur.borrow_mut() = settled_target.to_string());
+        if let Some(body) = document().body() {
+            let _ = body.set_attribute("data-screen", settled_target);
+        }
+        update_tab_attributes(settled_target);
+        sync_companion_button(settled_target);
+        close_popovers();
+        if settled_target != "activity" {
+            close_search();
+        }
+        haptic_impact("light");
+        if let Some(window) = window() {
+            if let Ok(history) = window.history() {
+                let _ = history.replace_state_with_url(
+                    &JsValue::NULL,
+                    "",
+                    Some(&format!("#{settled_target}")),
+                );
+            }
+        }
+    }
+
+    // Smooth 260ms ease-out settle on compositor
+    if st.dx != 0.0 && neighbor.is_some() {
+        let _ = render_tab_swipe_pose(st.from_screen, if st.dx < 0.0 { -1.0_f64.min(st.dx) } else { 1.0_f64.max(st.dx) }, false);
+        if let Some(from_el) = screen_element(st.from_screen) {
+            let _ = from_el.get_bounding_client_rect();
+        }
+    }
+
+    if commit {
+        let dir_dx = if st.dx < 0.0 { target_dx } else { target_dx };
+        if let Some(n_el) = screen_element(settled_target) {
+            if let Some(from_el) = screen_element(st.from_screen) {
+                set_class(&from_el, "is-tab-settling", true);
+                set_class(&n_el, "is-tab-settling", true);
+                if st.dx < 0.0 {
+                    set_style_prop(&from_el, "transform", "translate3d(-24%, 0, 0)");
+                    set_style_prop(&from_el, "--swipe-scrim", "1");
+                    set_style_prop(&n_el, "transform", "translate3d(0px, 0, 0)");
+                } else {
+                    set_style_prop(&from_el, "transform", "translate3d(100%, 0, 0)");
+                    set_style_prop(&n_el, "transform", "translate3d(0%, 0, 0)");
+                    set_style_prop(&n_el, "--swipe-scrim", "0");
+                }
+            }
+        }
+        let _ = dir_dx;
+    } else if neighbor.is_some() {
+        if let Some(from_el) = screen_element(st.from_screen) {
+            set_class(&from_el, "is-tab-settling", true);
+            set_style_prop(&from_el, "transform", "translate3d(0px, 0, 0)");
+            set_style_prop(&from_el, "--swipe-scrim", "0");
+            if let Some(n_name) = neighbor {
+                if let Some(n_el) = screen_element(n_name) {
+                    set_class(&n_el, "is-tab-settling", true);
+                    if st.dx < 0.0 {
+                        set_style_prop(&n_el, "transform", "translate3d(100%, 0, 0)");
+                    } else {
+                        set_style_prop(&n_el, "transform", "translate3d(-24%, 0, 0)");
+                        set_style_prop(&n_el, "--swipe-scrim", "1");
+                    }
+                }
+            }
+        }
+    } else if let Some(from_el) = screen_element(st.from_screen) {
+        set_class(&from_el, "is-tab-settling", true);
+        set_style_prop(&from_el, "transform", "translate3d(0px, 0, 0)");
+    }
+
+    let gen = SCREEN_GENERATION.with(|g| {
+        let next = g.get().wrapping_add(1);
+        g.set(next);
+        next
+    });
+    schedule(275, move || {
+        let still_current = SCREEN_GENERATION.with(|g| g.get() == gen);
+        if still_current {
+            apply_active_screen_immediately(settled_target);
+        }
+    });
+}
+
+fn wire_tab_swipe() {
+    let Some(app) = query("#app") else {
+        return;
+    };
+
+    on_with_options(app.unchecked_ref(), "touchstart", true, move |event| {
+        let Ok(touch_ev) = event.dyn_into::<TouchEvent>() else {
+            return;
+        };
+        if touch_ev.touches().length() != 1 || is_any_sheet_dragging() {
+            return;
+        }
+        let Some(target) = touch_ev.target().and_then(|t| t.dyn_into::<Element>().ok()) else {
+            return;
+        };
+        if is_tab_swipe_blocked_target(&target) {
+            return;
+        }
+        let Some(t) = touch_ev.touches().item(0) else {
+            return;
+        };
+        let cx = t.client_x() as f64;
+        let cy = t.client_y() as f64;
+        TAB_SWIPE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            *st = TabSwipeState::new();
+            st.tracking = true;
+            st.start_x = cx;
+            st.start_y = cy;
+            st.last_x = cx;
+            st.last_t = now_ms();
+            st.from_screen = current_screen_static();
+        });
+    });
+
+    on_with_options(app.unchecked_ref(), "touchmove", false, move |event| {
+        let Ok(touch_ev) = event.dyn_into::<TouchEvent>() else {
+            return;
+        };
+        let Some(t) = touch_ev.touches().item(0) else {
+            return;
+        };
+        let cx = t.client_x() as f64;
+        let cy = t.client_y() as f64;
+
+        let should_lock = TAB_SWIPE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            if !st.tracking || st.cancelled_by_vertical {
+                return (false, false);
+            }
+            if st.active {
+                st.pending_x = Some(cx);
+                return (true, false);
+            }
+            let dx = (cx - st.start_x).abs();
+            let dy = (cy - st.start_y).abs();
+            if dx > 10.0 && dx > dy * 1.25 {
+                if is_any_sheet_dragging() {
+                    st.cancelled_by_vertical = true;
+                    return (false, false);
+                }
+                st.active = true;
+                st.pending_x = Some(cx);
+                return (true, true);
+            }
+            (false, false)
+        });
+
+        if !should_lock.0 {
+            return;
+        }
+        if should_lock.1 {
+            // Cancel any unclaimed vertical sheet drag tracking cleanly
+            for name in ["wallet", "activity", "profile"] {
+                let rc = sheet_state_for(name);
+                let mut s = rc.borrow_mut();
+                if !s.dragging {
+                    s.source = DragSource::None;
+                }
+            }
+            close_popovers();
+        }
+        touch_ev.prevent_default();
+
+        let already_raf = TAB_SWIPE_RAF_ACTIVE.with(|f| {
+            if f.get() {
+                true
+            } else {
+                f.set(true);
+                false
+            }
+        });
+        if !already_raf {
+            if let Some(win) = window() {
+                let cb = Closure::once(move || {
+                    TAB_SWIPE_RAF_ACTIVE.with(|f| f.set(false));
+                    if let Some(px) = TAB_SWIPE.with(|c| c.borrow_mut().pending_x.take()) {
+                        step_tab_swipe(px);
+                    }
+                });
+                let _ = win.request_animation_frame(cb.as_ref().unchecked_ref());
+                cb.forget();
+            } else if let Some(px) = TAB_SWIPE.with(|c| c.borrow_mut().pending_x.take()) {
+                step_tab_swipe(px);
+            }
+        }
+    });
+
+    for ev_name in ["touchend", "touchcancel"] {
+        on_with_options(app.unchecked_ref(), ev_name, true, move |_| {
+            end_tab_swipe();
         });
     }
 }
@@ -1023,6 +1459,7 @@ fn wire_sheets() {
                     return;
                 }
                 st.start_y = t.client_y() as f64;
+                st.start_x = t.client_x() as f64;
                 st.last_y = st.start_y;
                 st.last_t = now_ms();
                 st.velocity_y = 0.0;
@@ -1031,6 +1468,9 @@ fn wire_sheets() {
             });
 
             on_with_options(sheet_el.unchecked_ref(), "touchmove", false, move |event| {
+                if TAB_SWIPE.with(|s| s.borrow().active) {
+                    return;
+                }
                 let Ok(touch_ev) = event.dyn_into::<TouchEvent>() else {
                     return;
                 };
@@ -1038,18 +1478,22 @@ fn wire_sheets() {
                     return;
                 };
                 let cy = t.client_y() as f64;
+                let cx = t.client_x() as f64;
                 let state_rc = sheet_state_for(name);
-                let (source, dragging, start_y) = {
+                let (source, dragging, start_y, start_x) = {
                     let st = state_rc.borrow();
-                    (st.source, st.dragging, st.start_y)
+                    (st.source, st.dragging, st.start_y, st.start_x)
                 };
                 if source != DragSource::SheetSurface {
                     return;
                 }
                 if !dragging {
-                    if (cy - start_y).abs() <= 6.0 {
+                    let dy = (cy - start_y).abs();
+                    let dx = (cx - start_x).abs();
+                    if dy <= 7.0 || dy < dx * 1.1 {
                         return;
                     }
+                    TAB_SWIPE.with(|ts| ts.borrow_mut().cancelled_by_vertical = true);
                     begin_sheet_drag(name, start_y, DragSource::SheetSurface);
                 }
                 touch_ev.prevent_default();
@@ -1109,6 +1553,7 @@ fn wire_sheets() {
                     return;
                 }
                 st.start_y = t.client_y() as f64;
+                st.start_x = t.client_x() as f64;
                 st.last_y = st.start_y;
                 st.last_t = now_ms();
                 st.velocity_y = 0.0;
@@ -1119,6 +1564,9 @@ fn wire_sheets() {
 
             let scroller_for_tm = scroller.clone();
             on_with_options(scroller.unchecked_ref(), "touchmove", false, move |event| {
+                if TAB_SWIPE.with(|s| s.borrow().active) {
+                    return;
+                }
                 let Ok(touch_ev) = event.dyn_into::<TouchEvent>() else {
                     return;
                 };
@@ -1126,34 +1574,38 @@ fn wire_sheets() {
                     return;
                 };
                 let cy = t.client_y() as f64;
+                let cx = t.client_x() as f64;
                 let state_rc = sheet_state_for(name);
 
-                let (source, dragging, p, start_y) = {
+                let (source, dragging, p, start_y, start_x) = {
                     let st = state_rc.borrow();
-                    (st.source, st.dragging, st.p, st.start_y)
+                    (st.source, st.dragging, st.p, st.start_y, st.start_x)
                 };
                 if source != DragSource::ScrollPull {
                     return;
                 }
 
                 let dy = cy - start_y;
+                let dx = cx - start_x;
                 let at_top = scroller_for_tm.scroll_top() <= 1;
 
-                // Prevent native WebKit inner rubber-band bounce before drag threshold hits
-                if p > 0.5 || (at_top && dy > 0.0) {
+                // Only block WebKit inner bounce when gesture is vertical-dominant (or already dragging vertically)
+                if dragging || ((p > 0.5 || (at_top && dy > 0.0)) && dy.abs() >= dx.abs()) {
                     touch_ev.prevent_default();
                 }
 
+                let vertical_dominant = dy.abs() > 7.0 && dy.abs() >= dx.abs() * 1.1;
                 let should_claim = if dragging {
                     true
                 } else if p > 0.5 {
-                    dy.abs() > 6.0
+                    vertical_dominant
                 } else {
-                    at_top && dy > 6.0
+                    at_top && dy > 7.0 && dy.abs() >= dx.abs() * 1.1
                 };
 
                 if should_claim {
                     if !dragging {
+                        TAB_SWIPE.with(|ts| ts.borrow_mut().cancelled_by_vertical = true);
                         let anchor_y = if dy.abs() <= 16.0 { start_y } else { cy };
                         begin_sheet_drag(name, anchor_y, DragSource::ScrollPull);
                     }
@@ -1207,20 +1659,104 @@ fn wire_sheets() {
         for sel in [".grab-handle-hit", ".tray-drag-bar"] {
             if let Ok(Some(handle)) = screen_el.query_selector(sel) {
                 let is_grab = sel == ".grab-handle-hit";
+
+                on_with_options(handle.unchecked_ref(), "touchstart", true, move |event| {
+                    let Ok(touch_ev) = event.dyn_into::<TouchEvent>() else {
+                        return;
+                    };
+                    if touch_ev.touches().length() != 1 {
+                        return;
+                    }
+                    let Some(target) = touch_ev.target().and_then(|t| t.dyn_into::<Element>().ok()) else {
+                        return;
+                    };
+                    if !is_grab && target.closest("button").ok().flatten().is_some() {
+                        return;
+                    }
+                    let Some(t) = touch_ev.touches().item(0) else {
+                        return;
+                    };
+                    let state_rc = sheet_state_for(name);
+                    let mut st = state_rc.borrow_mut();
+                    if st.dragging {
+                        return;
+                    }
+                    st.start_y = t.client_y() as f64;
+                    st.start_x = t.client_x() as f64;
+                    st.last_y = st.start_y;
+                    st.last_t = now_ms();
+                    st.velocity_y = 0.0;
+                    st.moved = false;
+                    st.source = DragSource::HandleOrBar;
+                });
+
+                on_with_options(handle.unchecked_ref(), "touchmove", false, move |event| {
+                    if TAB_SWIPE.with(|s| s.borrow().active) {
+                        return;
+                    }
+                    let Ok(touch_ev) = event.dyn_into::<TouchEvent>() else {
+                        return;
+                    };
+                    let Some(t) = touch_ev.touches().item(0) else {
+                        return;
+                    };
+                    let cy = t.client_y() as f64;
+                    let cx = t.client_x() as f64;
+                    let state_rc = sheet_state_for(name);
+                    let (source, dragging, start_y, start_x) = {
+                        let st = state_rc.borrow();
+                        (st.source, st.dragging, st.start_y, st.start_x)
+                    };
+                    if source != DragSource::HandleOrBar {
+                        return;
+                    }
+                    if !dragging {
+                        let dy = (cy - start_y).abs();
+                        let dx = (cx - start_x).abs();
+                        if dy <= 7.0 || dy < dx * 1.1 {
+                            return;
+                        }
+                        TAB_SWIPE.with(|ts| ts.borrow_mut().cancelled_by_vertical = true);
+                        begin_sheet_drag(name, start_y, DragSource::HandleOrBar);
+                    }
+                    touch_ev.prevent_default();
+                    move_sheet_drag(name, cy);
+                });
+
+                for ev_name in ["touchend", "touchcancel"] {
+                    let is_cancel = ev_name == "touchcancel";
+                    on_with_options(handle.unchecked_ref(), ev_name, true, move |_| {
+                        let tab_active = TAB_SWIPE.with(|s| s.borrow().active);
+                        let state_rc = sheet_state_for(name);
+                        let (dragging, source, cur_p) = {
+                            let st = state_rc.borrow();
+                            (st.dragging, st.source, st.p)
+                        };
+                        if dragging && source == DragSource::HandleOrBar {
+                            end_sheet_drag(name);
+                        } else if source == DragSource::HandleOrBar {
+                            state_rc.borrow_mut().source = DragSource::None;
+                            if is_grab && !is_cancel && !tab_active {
+                                snap_sheet(name, cur_p >= 0.5, true, false);
+                            }
+                        }
+                    });
+                }
+
                 on_element(&handle, "pointerdown", move |event| {
-                    let Some(target) = event
+                    let Ok(pe) = event.dyn_into::<PointerEvent>() else {
+                        return;
+                    };
+                    if pe.pointer_type() == "touch" || pe.button() != 0 {
+                        return;
+                    }
+                    let Some(target) = pe
                         .target()
                         .and_then(|t| t.dyn_into::<Element>().ok())
                     else {
                         return;
                     };
                     if !is_grab && target.closest("button").ok().flatten().is_some() {
-                        return;
-                    }
-                    let Ok(pe) = event.dyn_into::<PointerEvent>() else {
-                        return;
-                    };
-                    if pe.button() != 0 && pe.pointer_type() == "mouse" {
                         return;
                     }
                     begin_sheet_drag(name, pe.client_y() as f64, DragSource::HandleOrBar);

@@ -14,6 +14,8 @@ pub struct ScanQrResponse {
 #[serde(rename_all = "camelCase")]
 pub struct LaunchUpiRequest {
     pub uri: String,
+    #[serde(default)]
+    pub preferred_app: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,4 +92,38 @@ pub struct NativePlatformInfo {
     pub service_connected: bool,
     #[serde(default)]
     pub pending_alert_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncBankSmsRequest {
+    #[serde(default)]
+    pub days: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncBankSmsResponse {
+    #[serde(default)]
+    pub granted: bool,
+    #[serde(default)]
+    pub permission_requested: bool,
+    #[serde(default)]
+    pub alerts: Vec<NativeAlertPayload>,
+    #[serde(default)]
+    pub scanned_count: usize,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TriggerHapticRequest {
+    pub style: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TriggerHapticResponse {
+    pub triggered: bool,
 }

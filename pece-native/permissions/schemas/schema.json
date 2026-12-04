@@ -379,6 +379,18 @@
           "markdownDescription": "Denies the open_app_info_settings command without any pre-configured scope."
         },
         {
+          "description": "Enables the open_autostart_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-open-autostart-settings",
+          "markdownDescription": "Enables the open_autostart_settings command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the open_autostart_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-open-autostart-settings",
+          "markdownDescription": "Denies the open_autostart_settings command without any pre-configured scope."
+        },
+        {
           "description": "Enables the open_notification_access_settings command without any pre-configured scope.",
           "type": "string",
           "const": "allow-open-notification-access-settings",
@@ -427,10 +439,34 @@
           "markdownDescription": "Denies the scan_upi_qr command without any pre-configured scope."
         },
         {
-          "description": "Default permissions for the Pece native mobile bridge.\n#### This default permission set includes:\n\n- `allow-scan-upi-qr`\n- `allow-launch-upi-intent`\n- `allow-is-notification-access-enabled`\n- `allow-open-notification-access-settings`\n- `allow-open-app-info-settings`\n- `allow-is-battery-optimization-ignored`\n- `allow-request-battery-optimization`\n- `allow-peek-pending-native-alerts`\n- `allow-ack-pending-native-alerts`\n- `allow-native-platform-info`",
+          "description": "Enables the sync_bank_sms command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-sync-bank-sms",
+          "markdownDescription": "Enables the sync_bank_sms command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the sync_bank_sms command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-sync-bank-sms",
+          "markdownDescription": "Denies the sync_bank_sms command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the trigger_haptic command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-trigger-haptic",
+          "markdownDescription": "Enables the trigger_haptic command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the trigger_haptic command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-trigger-haptic",
+          "markdownDescription": "Denies the trigger_haptic command without any pre-configured scope."
+        },
+        {
+          "description": "Default permissions for the Pece native mobile bridge.\n#### This default permission set includes:\n\n- `allow-scan-upi-qr`\n- `allow-launch-upi-intent`\n- `allow-is-notification-access-enabled`\n- `allow-open-notification-access-settings`\n- `allow-open-app-info-settings`\n- `allow-open-autostart-settings`\n- `allow-is-battery-optimization-ignored`\n- `allow-request-battery-optimization`\n- `allow-peek-pending-native-alerts`\n- `allow-ack-pending-native-alerts`\n- `allow-native-platform-info`\n- `allow-sync-bank-sms`\n- `allow-trigger-haptic`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Default permissions for the Pece native mobile bridge.\n#### This default permission set includes:\n\n- `allow-scan-upi-qr`\n- `allow-launch-upi-intent`\n- `allow-is-notification-access-enabled`\n- `allow-open-notification-access-settings`\n- `allow-open-app-info-settings`\n- `allow-is-battery-optimization-ignored`\n- `allow-request-battery-optimization`\n- `allow-peek-pending-native-alerts`\n- `allow-ack-pending-native-alerts`\n- `allow-native-platform-info`"
+          "markdownDescription": "Default permissions for the Pece native mobile bridge.\n#### This default permission set includes:\n\n- `allow-scan-upi-qr`\n- `allow-launch-upi-intent`\n- `allow-is-notification-access-enabled`\n- `allow-open-notification-access-settings`\n- `allow-open-app-info-settings`\n- `allow-open-autostart-settings`\n- `allow-is-battery-optimization-ignored`\n- `allow-request-battery-optimization`\n- `allow-peek-pending-native-alerts`\n- `allow-ack-pending-native-alerts`\n- `allow-native-platform-info`\n- `allow-sync-bank-sms`\n- `allow-trigger-haptic`"
         }
       ]
     }

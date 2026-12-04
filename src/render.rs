@@ -1,4 +1,5 @@
 use pece_core::agents::build_dynamic_insight_cards;
+use pece_core::classifier::initials_monogram;
 use pece_core::types::{
     format_inr, format_inr_signed, AgentRunResult, CopilotState, OutboxStatus, PeriodWindow,
     ReminderStatus, Transaction, TxnKind, TxnSource,
@@ -51,7 +52,30 @@ fn brand_badge_html(t: &Transaction) -> String {
         "sent" | "transfer" => r##"<span class="tx-badge tx-badge--dark" aria-hidden="true"><svg viewBox="0 0 24 24" class="sent-arrow-mark"><path d="M6.5 17.5 17.5 6.5M8.5 6.5h9v9" fill="none" stroke="#FFFFFF" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/></svg></span>"##.into(),
         "shopping" => r##"<span class="tx-badge tx-badge--shopping" aria-hidden="true"><svg viewBox="0 0 24 24" class="bag-icon"><path d="M8.5 8.5V6.8a3.5 3.5 0 0 1 7 0v1.7" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path fill="currentColor" d="M5.4 8.2h13.2c.68 0 1.24.51 1.32 1.18l.95 9.1a2.1 2.1 0 0 1-2.09 2.32H5.22a2.1 2.1 0 0 1-2.09-2.32l.95-9.1A1.33 1.33 0 0 1 5.4 8.2Z"/></svg></span>"##.into(),
         "coffee" => r##"<span class="tx-badge tx-badge--coffee" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18"><path d="M5.4 10.5h10.2v2.7a5.1 5.1 0 0 1-5.1 5.1h0a5.1 5.1 0 0 1-5.1-5.1v-2.7Z" fill="currentColor"/><path d="M15.6 11.3h1.45a2.1 2.1 0 1 1 0 4.2H15.6" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/><path d="M4.6 19.6h11.8" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"/></svg></span>"##.into(),
-        _ => r##"<span class="tx-badge tx-badge--upi" aria-hidden="true">UPI</span>"##.into(),
+        "flipkart" => r##"<span class="tx-badge tx-badge--flipkart" aria-hidden="true"><svg viewBox="0 0 36 36" class="brand-full-mark"><circle cx="18" cy="18" r="18" fill="#2874F0"/><path d="M12.5 11.5h11l-1.3 13H13.8l-1.3-13Z" fill="#FFE500"/><path d="M15.8 11.5v-1.2a2.2 2.2 0 1 1 4.4 0v1.2" fill="none" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round"/><path d="M16 15.8h4.5m-4.5 2.4h3.2m-3.2-2.4v5.2" fill="none" stroke="#2874F0" stroke-width="1.75" stroke-linecap="round"/></svg></span>"##.into(),
+        "amazon" => r##"<span class="tx-badge tx-badge--amazon" aria-hidden="true"><svg viewBox="0 0 36 36" class="brand-full-mark"><circle cx="18" cy="18" r="18" fill="#131921"/><text x="18" y="20.5" text-anchor="middle" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', Arial, sans-serif" font-size="14" font-weight="800">a</text><path d="M11.5 23.6c3.8 2.6 9.2 2.6 13-.2" fill="none" stroke="#FF9900" stroke-width="2" stroke-linecap="round"/><path d="m22.7 22.1 2.1 1.1-1.1 2.1" fill="none" stroke="#FF9900" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></span>"##.into(),
+        "myntra" => r##"<span class="tx-badge tx-badge--myntra" aria-hidden="true"><svg viewBox="0 0 24 24" class="brand-mid-mark"><path d="M4.2 17.8 8.3 6.5l3.7 7.6 3.7-7.6 4.1 11.3" fill="none" stroke="#EC4899" stroke-width="2.35" stroke-linecap="round" stroke-linejoin="round"/></svg></span>"##.into(),
+        "metro" => r##"<span class="tx-badge tx-badge--metro" aria-hidden="true"><svg viewBox="0 0 36 36" class="brand-full-mark"><circle cx="18" cy="18" r="18" fill="#1D4ED8"/><rect x="11" y="9.5" width="14" height="14" rx="3.2" fill="#FFFFFF"/><rect x="13" y="12" width="10" height="4.8" rx="1.2" fill="#1D4ED8"/><circle cx="14.3" cy="20.2" r="1.2" fill="#1D4ED8"/><circle cx="21.7" cy="20.2" r="1.2" fill="#1D4ED8"/><path d="m13 24.2-2.2 2.8m12.2-2.8 2.2 2.8" fill="none" stroke="#FFFFFF" stroke-width="1.7" stroke-linecap="round"/></svg></span>"##.into(),
+        "dominos" => r##"<span class="tx-badge tx-badge--dominos" aria-hidden="true"><svg viewBox="0 0 36 36" class="brand-full-mark"><circle cx="18" cy="18" r="18" fill="#0B5ED7"/><g transform="rotate(-45 18 18)"><rect x="10.5" y="13.5" width="7.2" height="9" rx="1.5" fill="#E31837"/><rect x="18.3" y="13.5" width="7.2" height="9" rx="1.5" fill="#FFFFFF"/><circle cx="14.1" cy="18" r="1.15" fill="#FFFFFF"/><circle cx="21.9" cy="16.2" r="1" fill="#0B5ED7"/><circle cx="21.9" cy="19.8" r="1" fill="#0B5ED7"/></g></svg></span>"##.into(),
+        "phonepe" => r##"<span class="tx-badge tx-badge--phonepe" aria-hidden="true"><svg viewBox="0 0 36 36" class="brand-full-mark"><circle cx="18" cy="18" r="18" fill="#5F259F"/><text x="18" y="23" text-anchor="middle" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', Arial, sans-serif" font-size="14" font-weight="800">Pe</text></svg></span>"##.into(),
+        "sip" => r##"<span class="tx-badge tx-badge--sip" aria-hidden="true"><svg viewBox="0 0 24 24" class="brand-mid-mark"><path d="M5 17.5V13m4.6 4.5V10m4.6 7.5v-5.5m4.8 5.5V7" fill="none" stroke="#4F46E5" stroke-width="2.2" stroke-linecap="round"/><path d="m4.5 9.2 5.2-3.4 4.2 2.2L19 4.5" fill="none" stroke="#10B981" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg></span>"##.into(),
+        "health" => r##"<span class="tx-badge tx-badge--health" aria-hidden="true"><svg viewBox="0 0 24 24" class="brand-mid-mark"><path d="M9.5 5h5v4.5H19v5h-4.5V19h-5v-4.5H5v-5h4.5V5Z" fill="#0D9488"/></svg></span>"##.into(),
+        "bills" => r##"<span class="tx-badge tx-badge--bills" aria-hidden="true"><svg viewBox="0 0 24 24" class="brand-mid-mark"><path d="M13.2 4.2 6.8 13.2h4.9l-1 6.6 6.5-9.1h-4.8l.8-6.5Z" fill="#F59E0B"/></svg></span>"##.into(),
+        "bank_in" => r##"<span class="tx-badge tx-badge--salary" aria-hidden="true"><svg viewBox="0 0 24 24" class="salary-mark"><path d="M12 4 4.5 8.5h15L12 4Z" fill="#FFFFFF"/><rect x="4.5" y="9.2" width="15" height="1.5" rx="0.6" fill="#A7F3D0"/><rect x="6" y="11.6" width="2.4" height="5.4" rx="0.6" fill="#FFFFFF"/><rect x="10.8" y="11.6" width="2.4" height="5.4" rx="0.6" fill="#FFFFFF"/><rect x="15.6" y="11.6" width="2.4" height="5.4" rx="0.6" fill="#FFFFFF"/><rect x="4" y="17.8" width="16" height="2" rx="0.8" fill="#FFFFFF"/></svg></span>"##.into(),
+        "bank" => r##"<span class="tx-badge tx-badge--dark" aria-hidden="true"><svg viewBox="0 0 24 24" class="salary-mark"><path d="M12 4 4.5 8.5h15L12 4Z" fill="#FFFFFF"/><rect x="4.5" y="9.2" width="15" height="1.5" rx="0.6" fill="#A1A1AA"/><rect x="6" y="11.6" width="2.4" height="5.4" rx="0.6" fill="#FFFFFF"/><rect x="10.8" y="11.6" width="2.4" height="5.4" rx="0.6" fill="#FFFFFF"/><rect x="15.6" y="11.6" width="2.4" height="5.4" rx="0.6" fill="#FFFFFF"/><rect x="4" y="17.8" width="16" height="2" rx="0.8" fill="#FFFFFF"/></svg></span>"##.into(),
+        "p2p" => {
+            let initials = escape_html(&initials_monogram(&t.title));
+            format!(r##"<span class="tx-badge tx-badge--monogram" aria-hidden="true">{initials}</span>"##)
+        }
+        _ => {
+            let clean_t = t.title.trim();
+            if !clean_t.is_empty() && !clean_t.contains('@') && !clean_t.eq_ignore_ascii_case("unknown upi") {
+                let initials = escape_html(&initials_monogram(clean_t));
+                format!(r##"<span class="tx-badge tx-badge--monogram" aria-hidden="true">{initials}</span>"##)
+            } else {
+                r##"<span class="tx-badge tx-badge--upi" aria-hidden="true">UPI</span>"##.into()
+            }
+        }
     }
 }
 

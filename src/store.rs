@@ -343,6 +343,7 @@ pub fn invoke_native_scan_qr(
 
 pub fn invoke_native_launch_upi(
     uri: String,
+    preferred_app: String,
     on_done: impl FnOnce(bool, String, Option<String>, Option<String>) + 'static,
 ) {
     if !has_tauri_internals() {
@@ -350,7 +351,10 @@ pub fn invoke_native_launch_upi(
         return;
     }
     spawn_local(async move {
-        let payload = serde_json::json!({ "uri": uri });
+        let payload = serde_json::json!({
+            "uri": uri,
+            "preferredApp": preferred_app,
+        });
         let Ok(js_str) = serde_json::to_string(&payload) else {
             on_done(false, "serialize_error".into(), None, None);
             return;
@@ -373,6 +377,182 @@ pub fn invoke_native_launch_upi(
                 None,
                 err.as_string(),
             ),
+        }
+    });
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StatementExtractResult {
+    extracted_text: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncBankSmsResponse {
+    #[serde(default)]
+    granted: bool,
+    #[serde(default)]
+    permission_requested: bool,
+    #[serde(default)]
+    alerts: Vec<NativeAlertPayload>,
+    #[serde(default)]
+    scanned_count: usize,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = *chunk.get(1).unwrap_or(&0) as usize;
+        let b2 = *chunk.get(2).unwrap_or(&0) as usize;
+        out.push(TABLE[b0 >> 2] as char);
+        out.push(TABLE[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((b1 & 0x0f) << 2) | (b2 >> 6)] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[b2 & 0x3f] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub fn invoke_import_statement_bytes(
+    filename: String,
+    bytes: Vec<u8>,
+    on_done: impl FnOnce(Result<String, String>) + 'static,
+) {
+    if !has_tauri_internals() {
+        on_done(Err(
+            "Native PDF decoding requires the Pece mobile or desktop app.".into(),
+        ));
+        return;
+    }
+    spawn_local(async move {
+        let encoded = encode_base64(&bytes);
+        let payload = serde_json::json!({
+            "filename": filename,
+            "bytesBase64": encoded,
+        });
+        let Ok(js_str) = serde_json::to_string(&payload) else {
+            on_done(Err("Failed to encode statement bytes.".into()));
+            return;
+        };
+        let Ok(js_val) = js_sys::JSON::parse(&js_str) else {
+            on_done(Err("Failed to parse statement JSON.".into()));
+            return;
+        };
+        match invoke_tauri_async("import_statement_bytes", js_val).await {
+            Ok(val) => {
+                if let Some(parsed) = parse_js_value::<StatementExtractResult>(val) {
+                    on_done(Ok(parsed.extracted_text));
+                } else {
+                    on_done(Err("Unexpected PDF extraction payload.".into()));
+                }
+            }
+            Err(err) => on_done(Err(
+                err.as_string()
+                    .unwrap_or_else(|| "Unable to extract text from PDF.".into()),
+            )),
+        }
+    });
+}
+
+pub fn invoke_sync_bank_sms(
+    days: u32,
+    on_done: impl FnOnce(Result<(bool, bool, usize, usize, usize), String>) + 'static,
+) {
+    if !has_tauri_internals() {
+        on_done(Err("SMS inbox sync requires the Android Pece app.".into()));
+        return;
+    }
+    spawn_local(async move {
+        let payload = serde_json::json!({ "days": days });
+        let Ok(js_str) = serde_json::to_string(&payload) else {
+            on_done(Err("Serialize error".into()));
+            return;
+        };
+        let Ok(js_val) = js_sys::JSON::parse(&js_str) else {
+            on_done(Err("JSON error".into()));
+            return;
+        };
+        match invoke_tauri_async("plugin:pece-native|sync_bank_sms", js_val).await {
+            Ok(val) => {
+                let Some(resp) = parse_js_value::<SyncBankSmsResponse>(val) else {
+                    on_done(Err("Unexpected SMS sync response.".into()));
+                    return;
+                };
+                if let Some(err) = resp.error {
+                    if !err.is_empty() {
+                        on_done(Err(err));
+                        return;
+                    }
+                }
+                if !resp.granted {
+                    on_done(Ok((false, resp.permission_requested, 0, 0, 0)));
+                    return;
+                }
+                let mut added = 0usize;
+                let mut patched = 0usize;
+                COPILOT_STATE.with(|cell| {
+                    let mut state = cell.borrow_mut();
+                    for a in &resp.alerts {
+                        let msg = serde_json::json!({
+                            "title": a.title,
+                            "body": a.body,
+                            "rawText": a.raw_text,
+                            "sourceApp": "Bank SMS",
+                            "timestamp": a.timestamp,
+                        });
+                        if let Ok(json) = serde_json::to_string(&msg) {
+                            let outcome = state.ingest_or_patch_alert(
+                                &json,
+                                pece_core::types::TxnSource::UpiAlert,
+                            );
+                            added += outcome.accepted;
+                            patched += outcome.patched_existing;
+                        }
+                    }
+                });
+                let _ = persist_state_confirmed().await;
+                on_done(Ok((true, false, resp.scanned_count, added, patched)));
+            }
+            Err(err) => on_done(Err(
+                err.as_string()
+                    .unwrap_or_else(|| "Unable to sync Bank SMS inbox.".into()),
+            )),
+        }
+    });
+}
+
+pub fn invoke_open_autostart_settings() {
+    if !has_tauri_internals() {
+        return;
+    }
+    spawn_local(async move {
+        let empty = js_sys::Object::new();
+        let _ = invoke_tauri_async("plugin:pece-native|open_autostart_settings", empty.into()).await;
+    });
+}
+
+pub fn trigger_native_android_haptic(style: &str) {
+    if !has_tauri_internals() {
+        return;
+    }
+    let payload = serde_json::json!({ "style": style });
+    spawn_local(async move {
+        if let Ok(js_str) = serde_json::to_string(&payload) {
+            if let Ok(js_val) = js_sys::JSON::parse(&js_str) {
+                let _ = invoke_tauri_async("plugin:pece-native|trigger_haptic", js_val).await;
+            }
         }
     });
 }

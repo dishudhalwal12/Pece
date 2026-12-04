@@ -28,6 +28,68 @@ fn save_copilot_state(
     guard.save_state(&state).map_err(|e| e.to_string())
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StatementExtractResult {
+    extracted_text: String,
+    is_pdf: bool,
+}
+
+fn decode_base64_bytes(input: &str) -> Result<Vec<u8>, String> {
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if clean.len() % 4 != 0 {
+        return Err("Invalid base64 length".into());
+    }
+    let decode_char = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for chunk in clean.chunks_exact(4) {
+        let a = decode_char(chunk[0]).ok_or_else(|| "Invalid base64".to_string())?;
+        let b = decode_char(chunk[1]).ok_or_else(|| "Invalid base64".to_string())?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = decode_char(chunk[2]).ok_or_else(|| "Invalid base64".to_string())?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = decode_char(chunk[3]).ok_or_else(|| "Invalid base64".to_string())?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+fn import_statement_bytes(
+    filename: String,
+    bytes_base64: String,
+) -> Result<StatementExtractResult, String> {
+    let raw = decode_base64_bytes(&bytes_base64)?;
+    let lower = filename.trim().to_ascii_lowercase();
+    let is_pdf = lower.ends_with(".pdf") || raw.starts_with(b"%PDF");
+    let extracted_text = if is_pdf {
+        pdf_extract::extract_text_from_mem(&raw)
+            .map_err(|e| format!("Unable to extract PDF text locally: {e}"))?
+    } else {
+        String::from_utf8_lossy(&raw).into_owned()
+    };
+    Ok(StatementExtractResult {
+        extracted_text,
+        is_pdf,
+    })
+}
+
 #[tauri::command]
 fn reset_copilot_state(db: tauri::State<'_, AppDbState>) -> Result<CopilotState, String> {
     let mut guard = db.0.lock().map_err(|_| "db lock poisoned".to_string())?;
@@ -290,7 +352,8 @@ pub fn run() {
             dismiss_native_splash,
             load_copilot_state,
             save_copilot_state,
-            reset_copilot_state
+            reset_copilot_state,
+            import_statement_bytes
         ])
         .setup(|app| {
             let db_path = app

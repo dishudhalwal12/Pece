@@ -4,6 +4,7 @@ use tauri::{plugin::PluginApi, AppHandle, Runtime};
 use crate::models::{
     AckAlertsRequest, AckAlertsResponse, BoolFlagResponse, LaunchUpiRequest, LaunchUpiResponse,
     NativePlatformInfo, OpenSettingsResponse, PeekAlertsResponse, ScanQrResponse,
+    SyncBankSmsRequest, SyncBankSmsResponse, TriggerHapticRequest, TriggerHapticResponse,
 };
 
 pub fn init<R: Runtime, C: DeserializeOwned>(
@@ -53,6 +54,10 @@ impl<R: Runtime> PeceNative<R> {
         Ok(OpenSettingsResponse { opened: false })
     }
 
+    pub fn open_autostart_settings(&self) -> crate::Result<OpenSettingsResponse> {
+        Ok(OpenSettingsResponse { opened: false })
+    }
+
     pub fn is_battery_optimization_ignored(&self) -> crate::Result<BoolFlagResponse> {
         Ok(BoolFlagResponse { enabled: false })
     }
@@ -86,5 +91,19 @@ impl<R: Runtime> PeceNative<R> {
             service_connected: false,
             pending_alert_count: 0,
         })
+    }
+
+    pub fn sync_bank_sms(&self, _req: SyncBankSmsRequest) -> crate::Result<SyncBankSmsResponse> {
+        Ok(SyncBankSmsResponse {
+            granted: false,
+            permission_requested: false,
+            alerts: Vec::new(),
+            scanned_count: 0,
+            error: Some("SMS inbox sync is only supported on Android.".into()),
+        })
+    }
+
+    pub fn trigger_haptic(&self, _req: TriggerHapticRequest) -> crate::Result<TriggerHapticResponse> {
+        Ok(TriggerHapticResponse { triggered: false })
     }
 }

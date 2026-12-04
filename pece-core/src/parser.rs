@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::classifier::{
+    classify_indian_transaction, extract_structured_narration, normalize_title_case,
+};
 use crate::types::{Category, Confidence, MerchantMapping, Transaction, TxnKind, TxnSource};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,9 +236,19 @@ pub fn resolve_upi_launch_uri(
 ) -> String {
     if let Some(parsed_qr) = qr {
         if parsed_qr.is_verified_merchant {
-            return parsed_qr.raw_payload.clone();
+            if parsed_qr.has_locked_amount || edited_paise <= 0 {
+                return parsed_qr.raw_payload.clone();
+            }
+            let sep = if parsed_qr.raw_payload.contains('?') { "&" } else { "?" };
+            return format!(
+                "{}{}am={}",
+                parsed_qr.raw_payload,
+                sep,
+                format_upi_amount_param(edited_paise)
+            );
         }
-        // Preserve all scanned P2P QR parameters (mode, purpose, mc, orgid, cu, pa with literal @, etc.)
+        // Personal P2P QR: preserve original pa (literal @), pn, cu=INR, mode/purpose/mc/orgid,
+        // clean decimal am, and omit tr so unsigned P2P QRs avoid fake/stale reference validation failures.
         if let Some((base, query)) = parsed_qr.raw_payload.split_once('?') {
             let mut pairs: Vec<(String, String)> = Vec::new();
             let mut has_am = false;
@@ -264,6 +277,9 @@ pub fn resolve_upi_launch_uri(
                             pairs.push((k.trim().to_string(), encode_uri_component(edited_note.trim())));
                             has_tn = true;
                         }
+                    }
+                    "tr" => {
+                        // Omit unsigned/stale tr on personal P2P QR intents
                     }
                     "cu" => {
                         has_cu = true;
@@ -312,12 +328,25 @@ fn contains_word(hay_lower: &str, needle: &str) -> bool {
         .any(|tok| tok == needle)
 }
 
-/// On-device privacy guard executed BEFORE any parsing or storage.
-/// Rejects OTPs, verification codes, collect requests, promos, and failed payments.
+/// On-device privacy & 3-layer Anti-Loan / Promo Spam Shield executed BEFORE parsing/storage.
 pub fn run_privacy_noise_guard(raw_text: &str) -> GuardVerdict {
     let lower = raw_text.trim().to_ascii_lowercase();
     if lower.is_empty() {
         return GuardVerdict::BlockNonTransaction("Empty alert text");
+    }
+
+    const URL_MARKERS: &[&str] = &[
+        "http://",
+        "https://",
+        "bit.ly",
+        "tinyurl",
+        "wa.me",
+        "click here",
+        "tap here",
+        "download app",
+    ];
+    if URL_MARKERS.iter().any(|k| lower.contains(k)) {
+        return GuardVerdict::BlockPromo("Blocked link/phishing spam alert before storage");
     }
 
     const OTP_KEYWORDS: &[&str] = &[
@@ -344,17 +373,26 @@ pub fn run_privacy_noise_guard(raw_text: &str) -> GuardVerdict {
         "requested rs",
         "requested ₹",
         "requested inr",
+        "pre-approved",
+        "preapproved",
+        "loan",
+        "apply now",
+        "grab",
+        "claim now",
+        "credit limit",
+        "disbursal",
+        "instant cash",
+        "wallet bonus",
         "cashback",
         "offer",
         "win",
         "reward",
+        "congratulations",
+        "kyc update",
+        "verify now",
         "scratch card",
         "use code",
         "coupon",
-        "pre-approved loan",
-        "loan offer",
-        "credit limit increase",
-        "e-statement",
         "due on",
         "reminder",
         "due reminder",
@@ -362,14 +400,24 @@ pub fn run_privacy_noise_guard(raw_text: &str) -> GuardVerdict {
         "failed",
         "unsuccessful",
         "insufficient",
-        "available balance",
-        "avail bal",
     ];
     if COLLECT_AND_PROMO_KEYWORDS
         .iter()
         .any(|k| contains_word(&lower, k))
     {
-        return GuardVerdict::BlockPromo("Blocked promo, collect request, or failed alert");
+        return GuardVerdict::BlockPromo("Blocked promo, loan bait, collect request, or failed alert");
+    }
+
+    let is_pure_balance_or_stmt = ["available balance", "avail bal", "e-statement"]
+        .iter()
+        .any(|k| contains_word(&lower, k));
+    let has_action_verb = [
+        "debited", "credited", "spent", "paid", "withdrawn", "deposited", "refunded",
+    ]
+    .iter()
+    .any(|v| contains_word(&lower, v));
+    if is_pure_balance_or_stmt && !has_action_verb {
+        return GuardVerdict::BlockPromo("Blocked non-transaction balance/statement notice");
     }
 
     GuardVerdict::Allow
@@ -387,50 +435,7 @@ pub fn sha256_hex(input: &str) -> String {
 }
 
 pub fn classify_txn_kind(raw_text: &str, vpa: &str, is_credit: bool) -> TxnKind {
-    let hay = format!("{raw_text} {vpa}").to_ascii_lowercase();
-
-    const INVESTMENT_MARKERS: &[&str] = &[
-        "zerodha",
-        "iccl",
-        "indian clearing corp",
-        "bse star",
-        "nse clearing",
-        "coin by zerodha",
-        "groww",
-        "kuvera",
-        "indmoney",
-        "paytm money",
-        "upstox",
-        "angel one",
-        "mfcentral",
-        "cams",
-        "kfintech",
-        "mutual fund",
-        "sip",
-        "nps",
-        "ppf",
-    ];
-    if INVESTMENT_MARKERS.iter().any(|m| hay.contains(m)) {
-        return TxnKind::Investment;
-    }
-
-    const SELF_TRANSFER_MARKERS: &[&str] = &[
-        "self transfer",
-        "self-transfer",
-        "own account",
-        "own a/c",
-        "own bank",
-        "to self",
-    ];
-    if SELF_TRANSFER_MARKERS.iter().any(|m| hay.contains(m)) {
-        return TxnKind::SelfTransfer;
-    }
-
-    if is_credit {
-        TxnKind::Income
-    } else {
-        TxnKind::Expense
-    }
+    classify_indian_transaction(raw_text, "", vpa, "", is_credit, None).txn_kind
 }
 
 pub fn infer_category_and_brand(
@@ -439,51 +444,24 @@ pub fn infer_category_and_brand(
     raw_text: &str,
     kind: TxnKind,
 ) -> (Category, String, bool) {
+    let is_credit = kind == TxnKind::Income;
+    let c = classify_indian_transaction(raw_text, merchant, vpa, "", is_credit, None);
     match kind {
-        TxnKind::Investment => return (Category::Investment, "zerodha".into(), true),
-        TxnKind::SelfTransfer => return (Category::Transfer, "transfer".into(), false),
+        TxnKind::Investment => (Category::Investment, c.brand_key, true),
+        TxnKind::SelfTransfer => (Category::Transfer, "transfer".into(), false),
         TxnKind::Income => {
-            let hay = format!("{merchant} {raw_text}").to_ascii_lowercase();
-            let brand = if hay.contains("clave") {
-                "clave"
+            let b = if c.brand_key == "clave"
+                || c.brand_key == "bank_in"
+                || c.brand_key == "sip"
+            {
+                c.brand_key
             } else {
-                "salary"
+                "salary".into()
             };
-            return (Category::Salary, brand.into(), false);
+            (Category::Salary, b, false)
         }
-        TxnKind::Expense => {}
+        TxnKind::Expense => (c.category, c.brand_key, c.is_autopay),
     }
-
-    let hay = format!("{merchant} {vpa} {raw_text}").to_ascii_lowercase();
-    if hay.contains("swiggy") {
-        return (Category::Food, "swiggy".into(), false);
-    }
-    if hay.contains("zomato") || hay.contains("coffee") || hay.contains("cafe") || hay.contains("starbucks") || hay.contains("chai") {
-        return (Category::Food, "coffee".into(), false);
-    }
-    if hay.contains("uber") || hay.contains("ola") || hay.contains("rapido") || hay.contains("metro") || hay.contains("indigo") || hay.contains("irctc") {
-        return (Category::Travel, "uber".into(), false);
-    }
-    if hay.contains("youtube") {
-        return (Category::Entertainment, "youtube".into(), true);
-    }
-    if hay.contains("spotify") {
-        return (Category::Entertainment, "spotify".into(), true);
-    }
-    if hay.contains("netflix") || hay.contains("hotstar") || hay.contains("prime video") {
-        return (Category::Entertainment, "youtube".into(), true);
-    }
-    if hay.contains("figma") {
-        return (Category::Bills, "figma".into(), true);
-    }
-    if hay.contains("jio") || hay.contains("airtel") || hay.contains("broadband") || hay.contains("electricity") || hay.contains("bescom") || hay.contains("rent") {
-        return (Category::Bills, "jio".into(), true);
-    }
-    if hay.contains("blinkit") || hay.contains("zepto") || hay.contains("amazon") || hay.contains("flipkart") || hay.contains("myntra") || hay.contains("aster") {
-        return (Category::Shopping, "shopping".into(), false);
-    }
-
-    (Category::Other, "upi".into(), hay.contains("autopay") || hay.contains("mandate"))
 }
 
 pub fn parse_indian_amount_to_paise(text: &str) -> Option<i64> {
@@ -745,17 +723,92 @@ fn detect_credit(raw_text: &str) -> bool {
     has_credit && !has_debit
 }
 
+fn month_num_from_abbr(tok: &str) -> Option<u32> {
+    match tok.trim().to_ascii_lowercase().get(..3)? {
+        "jan" => Some(1),
+        "feb" => Some(2),
+        "mar" => Some(3),
+        "apr" => Some(4),
+        "may" => Some(5),
+        "jun" => Some(6),
+        "jul" => Some(7),
+        "aug" => Some(8),
+        "sep" => Some(9),
+        "oct" => Some(10),
+        "nov" => Some(11),
+        "dec" => Some(12),
+        _ => None,
+    }
+}
+
+pub fn normalize_indian_date_str(raw: &str) -> Option<String> {
+    let t = raw.trim().split_whitespace().next().unwrap_or(raw.trim());
+    if t.len() >= 10 && t.chars().nth(4) == Some('-') {
+        let base = &t[..10];
+        let y: u32 = base[..4].parse().ok()?;
+        let m: u32 = base[5..7].parse().ok()?;
+        let d: u32 = base[8..10].parse().ok()?;
+        if (1990..=2099).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d) {
+            return Some(format!("{y:04}-{m:02}-{d:02}T12:00:00+05:30"));
+        }
+    }
+
+    // DD-MM-YYYY, DD/MM/YYYY, DD-MM-YY, DD/MM/YY, DD-MMM-YYYY, DD-MMM-YY
+    let sep = if t.contains('-') {
+        '-'
+    } else if t.contains('/') {
+        '/'
+    } else {
+        return None;
+    };
+    let parts: Vec<&str> = t.split(sep).map(str::trim).collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let d: u32 = parts[0].parse().ok()?;
+    let m: u32 = if let Ok(num) = parts[1].parse::<u32>() {
+        num
+    } else {
+        month_num_from_abbr(parts[1])?
+    };
+    let raw_y: u32 = parts[2].parse().ok()?;
+    let y = if raw_y < 100 {
+        if raw_y <= 50 { 2000 + raw_y } else { 1900 + raw_y }
+    } else {
+        raw_y
+    };
+    if (1990..=2099).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d) {
+        Some(format!("{y:04}-{m:02}-{d:02}T12:00:00+05:30"))
+    } else {
+        None
+    }
+}
+
 fn normalize_timestamp_ist(ts: Option<&str>, fallback: &str) -> String {
     match ts.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) if raw.contains("+05:30") => raw.to_string(),
-        Some(raw) if raw.len() == 10 && raw.chars().nth(4) == Some('-') => {
-            format!("{raw}T12:00:00+05:30")
-        }
         Some(raw) if raw.contains('T') => {
             let base = raw.trim_end_matches('Z');
             format!("{base}+05:30")
         }
-        _ => fallback.to_string(),
+        Some(raw) => {
+            // Try DD Mon YYYY (space separated)
+            let space_parts: Vec<&str> = raw.split_whitespace().collect();
+            if space_parts.len() >= 3 {
+                if let (Ok(d), Some(m), Ok(raw_y)) = (
+                    space_parts[0].parse::<u32>(),
+                    month_num_from_abbr(space_parts[1]),
+                    space_parts[2].parse::<u32>(),
+                ) {
+                    let y = if raw_y < 100 { 2000 + raw_y } else { raw_y };
+                    if (1990..=2099).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d) {
+                        return format!("{y:04}-{m:02}-{d:02}T12:00:00+05:30");
+                    }
+                }
+            }
+            normalize_indian_date_str(raw).unwrap_or_else(|| fallback.to_string())
+        }
+        None => fallback.to_string(),
     }
 }
 
@@ -814,20 +867,57 @@ pub fn parse_upi_or_sms_alert(
         verdict => return Err(verdict),
     }
 
+    let is_sms_source = source_app.to_ascii_lowercase().contains("sms");
+    if is_sms_source {
+        let lower = raw_text.to_ascii_lowercase();
+        let has_cue = [
+            "a/c",
+            "acct",
+            "account",
+            "upi",
+            "utr",
+            "neft",
+            "imps",
+            "rtgs",
+            "avl bal",
+            "available bal",
+            "debited",
+            "credited",
+            "spent",
+            "withdrawn",
+            "paid",
+            "deposited",
+            "refunded",
+        ]
+        .iter()
+        .any(|k| lower.contains(k));
+        if !has_cue {
+            return Err(GuardVerdict::BlockPromo("Blocked non-transaction SMS alert"));
+        }
+    }
+
     let amount_paise = parse_indian_amount_to_paise(&raw_text)
         .ok_or(GuardVerdict::BlockNonTransaction("No valid ₹ amount detected"))?;
     if amount_paise <= 0 {
         return Err(GuardVerdict::BlockNonTransaction("Zero amount ignored"));
     }
 
-    let is_credit = detect_credit(&raw_text);
-    let vpa = extract_vpa(&raw_text).unwrap_or_default();
+    let structured = extract_structured_narration(&raw_text);
+    let is_credit = structured.is_credit.unwrap_or_else(|| detect_credit(&raw_text));
+    let vpa = extract_vpa(&raw_text)
+        .or_else(|| (!structured.vpa.is_empty()).then(|| structured.vpa.clone()))
+        .unwrap_or_default();
     let phone_key = extract_indian_phone_from_vpa(&vpa).map(|p| format!("phone:{p}"));
-    let reference_id = extract_utr_reference(&raw_text).unwrap_or_default();
-    let mut txn_kind = classify_txn_kind(&raw_text, &vpa, is_credit);
+    let reference_id = extract_utr_reference(&raw_text)
+        .or_else(|| (!structured.utr.is_empty()).then(|| structured.utr.clone()))
+        .unwrap_or_default();
 
     let extracted_from_body = extract_merchant_phrase(&effective_body);
-    let extracted_name = if !extracted_from_body.is_empty() {
+    let extracted_name = if !structured.counterparty.is_empty()
+        && !is_placeholder_counterparty(&structured.counterparty)
+    {
+        normalize_title_case(&structured.counterparty)
+    } else if !extracted_from_body.is_empty() {
         extracted_from_body
     } else if !is_generic_notification_title(&effective_title)
         && !is_placeholder_counterparty(&effective_title)
@@ -854,64 +944,55 @@ pub fn parse_upi_or_sms_alert(
             })
         });
 
-    let (title, merchant, category, is_autopay, needs_review, confidence, brand_key) =
+    let (title, merchant, category, txn_kind, is_autopay, needs_review, confidence, brand_key) =
         if let Some(m) = mapping_hit {
-            if !is_credit {
-                txn_kind = m.txn_kind;
-            }
-            let brand = infer_category_and_brand(&m.display_title, &vpa, &raw_text, txn_kind).1;
+            let kind = if is_credit { TxnKind::Income } else { m.txn_kind };
+            let brand = infer_category_and_brand(&m.display_title, &vpa, &raw_text, kind).1;
             (
                 m.display_title.clone(),
                 m.display_title.clone(),
                 m.category,
+                kind,
                 m.is_autopay,
                 false,
                 Confidence::High,
                 brand,
             )
         } else {
-            let merchant_guess = if !extracted_name.is_empty() {
-                extracted_name.clone()
-            } else {
-                String::new()
-            };
-
+            let classified = classify_indian_transaction(
+                &raw_text,
+                &extracted_name,
+                &vpa,
+                "",
+                is_credit,
+                None,
+            );
             let is_cryptic_vpa = !vpa.is_empty()
-                && (merchant_guess.is_empty()
-                    || merchant_guess.contains("paytmqr")
-                    || vpa.starts_with("paytmqr")
-                    || vpa.chars().filter(|c| c.is_ascii_digit()).count() >= 3);
-
-            let (cat, brand, autopay) =
-                infer_category_and_brand(&merchant_guess, &vpa, &raw_text, txn_kind);
-
-            let needs_review = merchant_guess.is_empty() || is_cryptic_vpa;
-            let final_merchant = if !merchant_guess.is_empty() {
-                merchant_guess.clone()
-            } else if !vpa.is_empty() {
+                && (extracted_name.is_empty()
+                    || classified.needs_review
+                    || vpa.starts_with("paytmqr"));
+            let review = classified.needs_review || is_cryptic_vpa || extracted_name.is_empty();
+            let final_title = if classified.title.is_empty() && !vpa.is_empty() {
                 vpa.clone()
             } else {
-                "Unknown UPI".into()
+                classified.title
             };
-
-            let display_title = final_merchant.clone();
-
-            let conf = if !needs_review && (!reference_id.is_empty() || !vpa.is_empty()) {
+            let conf = if !review && (!reference_id.is_empty() || !vpa.is_empty()) {
                 Confidence::High
-            } else if needs_review {
+            } else if review {
                 Confidence::Low
             } else {
                 Confidence::Medium
             };
-
             (
-                display_title,
-                final_merchant,
-                cat,
-                autopay,
-                needs_review,
+                final_title.clone(),
+                if classified.merchant.is_empty() { final_title } else { classified.merchant },
+                classified.category,
+                classified.txn_kind,
+                classified.is_autopay,
+                review,
                 conf,
-                brand,
+                classified.brand_key,
             )
         };
 
@@ -999,6 +1080,51 @@ fn split_csv_row(line: &str) -> Vec<String> {
     cols
 }
 
+fn run_statement_row_guard(row: &str) -> GuardVerdict {
+    let lower = row.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return GuardVerdict::BlockNonTransaction("Empty row");
+    }
+    if lower.contains("http://") || lower.contains("https://") || lower.contains("bit.ly") {
+        return GuardVerdict::BlockPromo("URL spam row skipped");
+    }
+    if contains_word(&lower, "otp")
+        || contains_word(&lower, "verification code")
+        || contains_word(&lower, "one time password")
+        || contains_word(&lower, "do not share")
+    {
+        return GuardVerdict::BlockOtp("OTP noise row skipped");
+    }
+    if contains_word(&lower, "congratulations")
+        || contains_word(&lower, "claim now")
+        || contains_word(&lower, "apply now")
+        || contains_word(&lower, "collect request")
+    {
+        return GuardVerdict::BlockPromo("Promo row skipped");
+    }
+    GuardVerdict::Allow
+}
+
+fn parse_dr_cr_flag(raw: &str) -> Option<bool> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if matches!(lower.as_str(), "cr" | "credit" | "c" | "dep" | "deposit" | "income")
+        || lower.starts_with("cr")
+    {
+        return Some(true);
+    }
+    if matches!(lower.as_str(), "db" | "dr" | "debit" | "d" | "w" | "withdrawal")
+        || lower.starts_with("db")
+        || lower.starts_with("dr")
+        || lower.contains("debit")
+    {
+        return Some(false);
+    }
+    None
+}
+
 pub fn parse_csv_statement(
     csv_text: &str,
     mappings: &[MerchantMapping],
@@ -1014,43 +1140,65 @@ pub fn parse_csv_statement(
 
     let headers: Vec<String> = split_csv_row(first_line)
         .into_iter()
-        .map(|h| h.to_ascii_lowercase())
+        .map(|h| h.trim_start_matches('\u{feff}').to_ascii_lowercase())
         .collect();
 
     let has_header = headers.iter().any(|h| {
         h.contains("amount")
             || h.contains("debit")
+            || h.contains("credit")
+            || h.contains("withdrawal")
+            || h.contains("deposit")
+            || h.contains("drcr")
+            || h.contains("dr/cr")
             || h.contains("description")
             || h.contains("narration")
+            || h.contains("particular")
             || h.contains("date")
             || h.contains("merchant")
+            || h.contains("mode")
     });
 
     let mut date_idx = None;
     let mut desc_idx = None;
+    let mut name_idx = None;
+    let mut mode_idx = None;
     let mut vpa_idx = None;
+    let mut ref_idx = None;
     let mut amount_idx = None;
+    let mut balance_idx = None;
     let mut debit_idx = None;
     let mut credit_idx = None;
-    let mut type_idx = None;
+    let mut drcr_idx = None;
     let mut cat_idx = None;
 
     if has_header {
         for (i, h) in headers.iter().enumerate() {
-            if h.contains("date") {
+            let h_clean: String = h.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+            if h_clean == "date" || h_clean == "txndate" || h_clean == "transactiondate" || (date_idx.is_none() && h.contains("date") && !h.contains("value")) {
                 date_idx = Some(i);
-            } else if h.contains("vpa") || h.contains("upi") {
-                vpa_idx = Some(i);
-            } else if h.contains("desc") || h.contains("narration") || h.contains("merchant") || h.contains("title") || h.contains("particular") {
+            } else if h_clean == "valuedate" && date_idx.is_none() {
+                date_idx = Some(i);
+            } else if h_clean == "drcr" || h_clean == "type" || h_clean == "kind" || h_clean == "txntype" {
+                drcr_idx = Some(i);
+            } else if h_clean == "mode" || h_clean == "channel" {
+                mode_idx = Some(i);
+            } else if h_clean == "name" || h_clean == "merchant" || h_clean == "counterparty" {
+                name_idx = Some(i);
+            } else if h.contains("desc") || h.contains("narration") || h.contains("particular") || h.contains("remark") || h_clean == "title" {
                 desc_idx = Some(i);
-            } else if h.contains("debit") || h.contains("withdrawal") {
+            } else if h.contains("vpa") || h_clean == "upiid" {
+                vpa_idx = Some(i);
+            } else if h.contains("ref") || h.contains("utr") || h.contains("chq") {
+                ref_idx = Some(i);
+            } else if h.contains("debit") || h.contains("withdrawal") || h_clean == "dr" {
                 debit_idx = Some(i);
-            } else if h.contains("credit") || h.contains("deposit") {
+            } else if h.contains("credit") || h.contains("deposit") || h_clean == "cr" {
                 credit_idx = Some(i);
-            } else if h.contains("amount") {
+            } else if h_clean == "amount" || h.contains("amount") {
                 amount_idx = Some(i);
-            } else if h.contains("type") || h.contains("kind") || h.contains("dr/cr") {
-                type_idx = Some(i);
+            } else if h.contains("balance") {
+                balance_idx = Some(i);
             } else if h.contains("cat") {
                 cat_idx = Some(i);
             }
@@ -1067,8 +1215,8 @@ pub fn parse_csv_statement(
     let mut skipped_noise = 0usize;
     let mut malformed = 0usize;
 
-    for row in rows_iter {
-        if !matches!(run_privacy_noise_guard(row), GuardVerdict::Allow) {
+    for (row_idx, row) in rows_iter.enumerate() {
+        if !matches!(run_statement_row_guard(row), GuardVerdict::Allow) {
             skipped_noise += 1;
             continue;
         }
@@ -1078,15 +1226,49 @@ pub fn parse_csv_statement(
             continue;
         }
 
+        let explicit_name = name_idx
+            .and_then(|i| cols.get(i))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let mode_str = mode_idx
+            .and_then(|i| cols.get(i))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
         let desc = desc_idx
             .and_then(|i| cols.get(i))
-            .cloned()
-            .or_else(|| cols.get(1).cloned())
-            .unwrap_or_default();
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if !explicit_name.is_empty() {
+                    explicit_name.clone()
+                } else if desc_idx.is_none() && name_idx.is_none() && cols.len() >= 2 {
+                    // Headerless fallback only when col[1] isn't just DrCr marker
+                    let c1 = cols[1].trim();
+                    if parse_dr_cr_flag(c1).is_some() {
+                        String::new()
+                    } else {
+                        c1.to_string()
+                    }
+                } else {
+                    String::new()
+                }
+            });
+
         let vpa_col = vpa_idx
             .and_then(|i| cols.get(i))
-            .cloned()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
             .or_else(|| extract_vpa(row))
+            .unwrap_or_default();
+        let ref_col = ref_idx
+            .and_then(|i| cols.get(i))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| extract_utr_reference(row))
+            .unwrap_or_default();
+        let bal_col = balance_idx
+            .and_then(|i| cols.get(i))
+            .map(|s| s.trim().to_string())
             .unwrap_or_default();
         let date_col = date_idx
             .and_then(|i| cols.get(i))
@@ -1114,102 +1296,513 @@ pub fn parse_csv_statement(
                 malformed += 1;
                 continue;
             };
-            let is_cr = type_idx
+            if amt <= 0 {
+                malformed += 1;
+                continue;
+            }
+            let drcr_credit = drcr_idx
                 .and_then(|i| cols.get(i))
-                .map(|t| {
-                    let tl = t.to_ascii_lowercase();
-                    tl.contains("cr") || tl.contains("credit") || tl.contains("income")
-                })
-                .unwrap_or(false)
-                || detect_credit(&desc);
+                .and_then(|s| parse_dr_cr_flag(s));
+            let is_cr = drcr_credit.unwrap_or_else(|| detect_credit(&format!("{desc} {mode_str}")));
             (amt, is_cr)
         };
 
-        let synthetic_text = format!("{desc} {vpa_col}");
-        let mut txn_kind = classify_txn_kind(&synthetic_text, &vpa_col, inferred_credit);
+        let effective_party = if !explicit_name.is_empty() {
+            explicit_name.as_str()
+        } else {
+            desc.as_str()
+        };
+
+        let mut classified = classify_indian_transaction(
+            &desc,
+            effective_party,
+            &vpa_col,
+            &mode_str,
+            inferred_credit,
+            None,
+        );
 
         let mapping_hit = mappings.iter().find(|m| {
             (!vpa_col.is_empty() && m.vpa_or_key.eq_ignore_ascii_case(&vpa_col))
-                || (!desc.is_empty() && m.vpa_or_key.eq_ignore_ascii_case(&desc))
+                || (!classified.vpa.is_empty() && m.vpa_or_key.eq_ignore_ascii_case(&classified.vpa))
+                || (!effective_party.is_empty() && m.vpa_or_key.eq_ignore_ascii_case(effective_party))
         });
 
-        let (title, merchant, category, is_autopay, needs_review, brand_key) =
-            if let Some(m) = mapping_hit {
-                txn_kind = m.txn_kind;
-                let brand = infer_category_and_brand(&m.display_title, &vpa_col, &desc, txn_kind).1;
-                let title_to_use = if !desc.trim().is_empty()
-                    && !desc.contains('@')
-                    && !desc.to_ascii_lowercase().contains("paytmqr")
-                    && !desc.to_ascii_lowercase().contains("unknown")
-                {
-                    clean_title_case(desc.trim())
-                } else {
-                    m.display_title.clone()
-                };
-                (
-                    title_to_use,
-                    m.display_title.clone(),
-                    m.category,
-                    m.is_autopay,
-                    false,
-                    brand,
-                )
-            } else {
-                let (mut cat, brand, autopay) =
-                    infer_category_and_brand(&desc, &vpa_col, row, txn_kind);
-                if let Some(ci) = cat_idx.and_then(|i| cols.get(i)) {
-                    if !ci.is_empty() && txn_kind == TxnKind::Expense {
-                        cat = Category::from_lossy(ci);
-                    }
-                }
-                let unknown = desc.trim().is_empty()
-                    || desc.to_ascii_lowercase().contains("unknown")
-                    || vpa_col.starts_with("paytmqr");
-                let clean_m = if desc.trim().is_empty() {
-                    vpa_col.clone()
-                } else {
-                    clean_title_case(desc.trim())
-                };
-                (
-                    clean_m.clone(),
-                    clean_m,
-                    cat,
-                    autopay,
-                    unknown,
-                    brand,
-                )
-            };
+        if let Some(m) = mapping_hit {
+            classified.txn_kind = if inferred_credit { TxnKind::Income } else { m.txn_kind };
+            classified.category = m.category;
+            classified.merchant = m.display_title.clone();
+            if classified.title.trim().is_empty()
+                || classified.title.contains('@')
+                || classified.title.to_ascii_lowercase().contains("paytmqr")
+            {
+                classified.title = m.display_title.clone();
+            }
+            classified.brand_key =
+                infer_category_and_brand(&m.display_title, &vpa_col, &desc, classified.txn_kind).1;
+            classified.is_autopay = m.is_autopay;
+            classified.needs_review = false;
+        } else if let Some(ci) = cat_idx.and_then(|i| cols.get(i)) {
+            if !ci.trim().is_empty() && classified.txn_kind == TxnKind::Expense {
+                classified.category = Category::from_lossy(ci);
+            }
+        }
+
+        // Preserve richer raw title if CSV gave a human title (e.g., "Gourmet Dinner")
+        if !desc.trim().is_empty()
+            && !desc.contains('/')
+            && !desc.contains('*')
+            && desc.len() > classified.title.len()
+            && !desc.to_ascii_lowercase().contains("unknown")
+            && parse_dr_cr_flag(&desc).is_none()
+            && !desc.chars().all(|c| !c.is_ascii_lowercase())
+        {
+            classified.title = desc.trim().to_string();
+        }
 
         let occurred_at_ist = normalize_timestamp_ist(date_col, now_ist);
-        let idem_key = sha256_hex(&format!(
-            "csv:{}:{amount_paise}:{}:{}",
-            merchant.to_ascii_lowercase(),
-            vpa_col,
-            occurred_at_ist.get(..10).unwrap_or("")
-        ));
+        let utr_final = if !ref_col.is_empty() {
+            ref_col
+        } else {
+            classified.utr.clone()
+        };
+        let vpa_final = if !vpa_col.is_empty() {
+            vpa_col.to_ascii_lowercase()
+        } else {
+            classified.vpa.clone()
+        };
+
+        let idem_seed = if !utr_final.is_empty() {
+            format!("csv:utr:{utr_final}:{amount_paise}:{}", classified.txn_kind.as_str())
+        } else {
+            format!(
+                "csv:{row_idx}:{}:{amount_paise}:{}:{}:{bal_col}:{}",
+                occurred_at_ist.get(..10).unwrap_or(""),
+                classified.txn_kind.as_str(),
+                classified.merchant.to_ascii_lowercase(),
+                mode_str.to_ascii_lowercase()
+            )
+        };
+        let idem_key = sha256_hex(&idem_seed);
+
+        let note = if !utr_final.is_empty() {
+            format!("CSV · Ref {utr_final}")
+        } else if !mode_str.is_empty() {
+            format!("CSV · {}", mode_str.trim())
+        } else {
+            "CSV Statement Import".into()
+        };
 
         parsed.push(ParsedAlert {
-            title,
-            merchant,
-            vpa: vpa_col,
+            title: classified.title,
+            merchant: classified.merchant,
+            vpa: vpa_final,
             amount_paise,
-            txn_kind,
-            category,
-            is_autopay,
-            confidence: if needs_review {
+            txn_kind: classified.txn_kind,
+            category: classified.category,
+            is_autopay: classified.is_autopay,
+            confidence: if classified.needs_review {
                 Confidence::Low
             } else {
                 Confidence::High
             },
-            needs_review,
-            reference_id: extract_utr_reference(row).unwrap_or_default(),
+            needs_review: classified.needs_review,
+            reference_id: utr_final,
             idempotency_key: idem_key,
             source_app: "CSV".into(),
             occurred_at_ist,
-            notes: "CSV Statement Import".into(),
-            brand_key,
+            notes: note,
+            brand_key: classified.brand_key,
         });
     }
 
     (parsed, skipped_noise, malformed)
+}
+
+fn find_leading_date_token(line: &str) -> Option<(String, &str)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let first = trimmed.split_whitespace().next()?;
+    if let Some(norm) = normalize_indian_date_str(first) {
+        let rest = trimmed[first.len()..].trim_start();
+        return Some((norm, rest));
+    }
+    // Also handle "04 Dec 2024 ..." / "4 Dec 24 ..."
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() >= 3 {
+        let maybe = format!("{} {} {}", parts[0], parts[1], parts[2]);
+        if parts[0].chars().all(|c| c.is_ascii_digit())
+            && month_num_from_abbr(parts[1]).is_some()
+            && parts[2].chars().all(|c| c.is_ascii_digit())
+        {
+            let norm = normalize_timestamp_ist(Some(&maybe), "");
+            if !norm.is_empty() {
+                if let Some(idx) = trimmed.find(parts[2]) {
+                    let rest = trimmed[idx + parts[2].len()..].trim_start();
+                    return Some((norm, rest));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_owner_name_from_statement(text: &str) -> Option<String> {
+    for line in text.lines().take(45) {
+        let clean = line.trim();
+        let lower = clean.to_ascii_lowercase();
+        for prefix in [
+            "customer name",
+            "account holder",
+            "account name",
+            "name :",
+            "name:",
+        ] {
+            if let Some(pos) = lower.find(prefix) {
+                let mut rest = clean[pos + prefix.len()..].trim();
+                if let Some(stripped) = rest.strip_prefix(':') {
+                    rest = stripped.trim();
+                }
+                // Stop before trailing metadata columns like "Account Number" or "CIF"
+                let r_lower = rest.to_ascii_lowercase();
+                let mut end = rest.len();
+                for stop in ["account no", "account number", "cif", "branch", "address", "statement"] {
+                    if let Some(s_pos) = r_lower.find(stop) {
+                        end = end.min(s_pos);
+                    }
+                }
+                let candidate = rest[..end].trim();
+                if candidate.len() >= 4 && candidate.chars().any(|c| c.is_ascii_alphabetic()) {
+                    return Some(candidate.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_statement_chrome_line(line: &str) -> bool {
+    let lower = line.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    [
+        "txn date",
+        "value date",
+        "tran date",
+        "date particulars",
+        "opening balance",
+        "closing balance",
+        "brought forward",
+        "carried forward",
+        "page ",
+        "page no",
+        "this is a computer generated",
+        "statement of account",
+        "branch code",
+        "ifsc code",
+        "micr code",
+        "account summary",
+        "cleared balance",
+    ]
+    .iter()
+    .any(|m| lower.starts_with(m) || lower.contains("computer generated statement"))
+}
+
+fn extract_statement_amount_and_direction(text: &str) -> Option<(i64, bool)> {
+    // Scan whitespace tokens for explicit SBI-style "<amount> DR" / "<amount> CR" (last non-balance first),
+    // falling back to decimal amounts before the final balance column.
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    let mut decimal_hits: Vec<(usize, i64, Option<bool>)> = Vec::new();
+
+    for (i, tok) in tokens.iter().enumerate() {
+        let clean_num = tok.trim_matches(|c: char| matches!(c, '₹' | ',' | ';'));
+        let upper = clean_num.to_ascii_uppercase();
+        let (num_slice, inline_dir) = if let Some(s) = upper.strip_suffix("DR") {
+            (s.trim(), Some(false))
+        } else if let Some(s) = upper.strip_suffix("CR") {
+            (s.trim(), Some(true))
+        } else {
+            (upper.as_str(), None)
+        };
+
+        // Require decimal point so 12-digit UTRs / dates / ref numbers are never mistaken for amounts
+        let has_dot = num_slice.contains('.');
+        let looks_numeric = !num_slice.is_empty()
+            && num_slice
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == ',' || c == '.');
+        if has_dot && looks_numeric {
+            if let Some(paise) = parse_decimal_rupees(&num_slice.replace(',', "")) {
+                if paise > 0 {
+                    let next_dir = inline_dir.or_else(|| {
+                        tokens.get(i + 1).and_then(|nxt| {
+                            let n_up = nxt.trim_matches('.').to_ascii_uppercase();
+                            match n_up.as_str() {
+                                "DR" | "DB" => Some(false),
+                                "CR" => Some(true),
+                                _ => None,
+                            }
+                        })
+                    });
+                    decimal_hits.push((i, paise, next_dir));
+                }
+            }
+        }
+    }
+
+    if decimal_hits.is_empty() {
+        return None;
+    }
+
+    // If multiple decimal hits exist on a statement row, the LAST is typically the running Balance.
+    if decimal_hits.len() >= 2 {
+        // Prefer an explicit DR/CR non-last hit (e.g. "250.00 DR  18,450.00 CR")
+        for hit in decimal_hits.iter().take(decimal_hits.len() - 1) {
+            if let Some(dir) = hit.2 {
+                return Some((hit.1, dir));
+            }
+        }
+        // Else take the penultimate amount (Debit/Credit column) and infer direction from narration
+        let chosen = decimal_hits[decimal_hits.len() - 2];
+        let dir = chosen.2.unwrap_or_else(|| {
+            let s = extract_structured_narration(text);
+            s.is_credit.unwrap_or_else(|| detect_credit(text))
+        });
+        return Some((chosen.1, dir));
+    }
+
+    // Single decimal amount hit
+    let only = decimal_hits[0];
+    let dir = only.2.unwrap_or_else(|| {
+        let s = extract_structured_narration(text);
+        s.is_credit.unwrap_or_else(|| detect_credit(text))
+    });
+    Some((only.1, dir))
+}
+
+/// Splits PDF lines where two date-prefixed transactions were extracted onto a single physical line.
+fn preprocess_statement_lines(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Scan tokens for an embedded date boundary after we already saw an earlier numeric token
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        let mut seen_amount_before = false;
+        let mut start_idx = 0usize;
+        for (i, tok) in tokens.iter().enumerate() {
+            if i > start_idx
+                && seen_amount_before
+                && normalize_indian_date_str(tok).is_some()
+            {
+                let chunk = tokens[start_idx..i].join(" ");
+                if !chunk.trim().is_empty() {
+                    out.push(chunk);
+                }
+                start_idx = i;
+                seen_amount_before = false;
+            }
+            let num_s = tok
+                .trim_matches(|c: char| matches!(c, '₹' | ',' | ';'))
+                .to_ascii_uppercase();
+            let clean = num_s.trim_end_matches("DR").trim_end_matches("CR");
+            if clean.contains('.') && clean.chars().all(|c| c.is_ascii_digit() || c == ',' || c == '.') {
+                seen_amount_before = true;
+            }
+        }
+        let tail = tokens[start_idx..].join(" ");
+        if !tail.trim().is_empty() {
+            out.push(tail);
+        }
+    }
+    out
+}
+
+/// Parses raw PDF/text Indian bank statements (SBI wrapped rows, HDFC, ICICI, Axis, Kotak).
+pub fn parse_bank_statement_text(
+    text: &str,
+    mappings: &[MerchantMapping],
+    now_ist: &str,
+) -> (Vec<ParsedAlert>, usize, usize) {
+    let owner_name = extract_owner_name_from_statement(text);
+
+    // Phase 1: Reconstruct wrapped multi-line rows triggered by leading transaction dates,
+    // splitting rows where two date-led transactions landed inside one block cleanly.
+    let logical_lines = preprocess_statement_lines(text);
+    let mut blocks: Vec<(String, String)> = Vec::new();
+    let mut cur_date: Option<String> = None;
+    let mut cur_buf = String::new();
+
+    for raw_line in &logical_lines {
+        let line = raw_line.trim();
+        if line.is_empty() || is_statement_chrome_line(line) {
+            continue;
+        }
+        if let Some((date_ist, rest)) = find_leading_date_token(line) {
+            if let Some(prev_date) = cur_date.take() {
+                if !cur_buf.trim().is_empty() {
+                    blocks.push((prev_date, cur_buf.trim().to_string()));
+                }
+            }
+            cur_date = Some(date_ist);
+            cur_buf.clear();
+            cur_buf.push_str(rest);
+        } else if cur_date.is_some() {
+            if !cur_buf.is_empty() {
+                cur_buf.push(' ');
+            }
+            cur_buf.push_str(line);
+        }
+    }
+    if let Some(prev_date) = cur_date {
+        if !cur_buf.trim().is_empty() {
+            blocks.push((prev_date, cur_buf.trim().to_string()));
+        }
+    }
+
+    let mut parsed = Vec::new();
+    let mut skipped_noise = 0usize;
+    let mut malformed = 0usize;
+
+    // Fallback: if no date-prefixed statement rows matched, try line-by-line UPI/SMS alert parsing
+    if blocks.is_empty() {
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            match parse_upi_or_sms_alert(line, mappings, now_ist) {
+                Ok(p) => parsed.push(p),
+                Err(GuardVerdict::BlockOtp(_)) | Err(GuardVerdict::BlockPromo(_)) => skipped_noise += 1,
+                Err(_) => {}
+            }
+        }
+        return (parsed, skipped_noise, malformed);
+    }
+
+    for (idx, (date_ist, body)) in blocks.into_iter().enumerate() {
+        if !matches!(run_statement_row_guard(&body), GuardVerdict::Allow) {
+            skipped_noise += 1;
+            continue;
+        }
+        let Some((amount_paise, is_credit)) = extract_statement_amount_and_direction(&body) else {
+            malformed += 1;
+            continue;
+        };
+        if amount_paise <= 0 {
+            malformed += 1;
+            continue;
+        }
+
+        // Strip trailing numeric amounts & DR/CR markers before extracting narration phrase
+        let narration_only = body
+            .split_whitespace()
+            .take_while(|tok| {
+                let cleaned = tok.trim_matches(|c: char| matches!(c, '₹' | ','));
+                let upper = cleaned.to_ascii_uppercase();
+                let num_s = upper.trim_end_matches("DR").trim_end_matches("CR");
+                !(num_s.contains('.') && num_s.chars().all(|c| c.is_ascii_digit() || c == ',' || c == '.'))
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let narration = if narration_only.trim().is_empty() {
+            body.clone()
+        } else {
+            narration_only
+        };
+
+        let mut classified = classify_indian_transaction(
+            &narration,
+            "",
+            "",
+            "",
+            is_credit,
+            owner_name.as_deref(),
+        );
+
+        let vpa = extract_vpa(&narration)
+            .or_else(|| (!classified.vpa.is_empty()).then(|| classified.vpa.clone()))
+            .unwrap_or_default();
+        let utr = extract_utr_reference(&narration)
+            .or_else(|| (!classified.utr.is_empty()).then(|| classified.utr.clone()))
+            .unwrap_or_default();
+
+        if let Some(m) = mappings
+            .iter()
+            .find(|m| !vpa.is_empty() && m.vpa_or_key.eq_ignore_ascii_case(&vpa))
+        {
+            classified.txn_kind = if is_credit { TxnKind::Income } else { m.txn_kind };
+            classified.category = m.category;
+            classified.merchant = m.display_title.clone();
+            classified.title = m.display_title.clone();
+            classified.brand_key =
+                infer_category_and_brand(&m.display_title, &vpa, &narration, classified.txn_kind).1;
+            classified.is_autopay = m.is_autopay;
+            classified.needs_review = false;
+        }
+
+        let idem_seed = if !utr.is_empty() {
+            format!("pdf:utr:{utr}:{amount_paise}:{}", classified.txn_kind.as_str())
+        } else {
+            format!(
+                "pdf:{idx}:{}:{amount_paise}:{}:{}",
+                date_ist.get(..10).unwrap_or(""),
+                classified.txn_kind.as_str(),
+                classified.merchant.to_ascii_lowercase()
+            )
+        };
+
+        let note = if !utr.is_empty() {
+            format!("Statement PDF · Ref {utr}")
+        } else {
+            "Statement PDF · On-device".into()
+        };
+
+        parsed.push(ParsedAlert {
+            title: classified.title,
+            merchant: classified.merchant,
+            vpa,
+            amount_paise,
+            txn_kind: classified.txn_kind,
+            category: classified.category,
+            is_autopay: classified.is_autopay,
+            confidence: if classified.needs_review {
+                Confidence::Low
+            } else {
+                Confidence::High
+            },
+            needs_review: classified.needs_review,
+            reference_id: utr,
+            idempotency_key: sha256_hex(&idem_seed),
+            source_app: "Statement".into(),
+            occurred_at_ist: date_ist,
+            notes: note,
+            brand_key: classified.brand_key,
+        });
+    }
+
+    (parsed, skipped_noise, malformed)
+}
+
+pub fn parse_statement_document(
+    text: &str,
+    filename: &str,
+    mappings: &[MerchantMapping],
+    now_ist: &str,
+) -> (Vec<ParsedAlert>, usize, usize) {
+    let lower_name = filename.trim().to_ascii_lowercase();
+    let looks_like_csv = lower_name.ends_with(".csv")
+        || (!lower_name.ends_with(".pdf")
+            && text
+                .lines()
+                .next()
+                .map(|l| l.matches(',').count() >= 2)
+                .unwrap_or(false));
+
+    if looks_like_csv {
+        parse_csv_statement(text, mappings, now_ist)
+    } else {
+        parse_bank_statement_text(text, mappings, now_ist)
+    }
 }

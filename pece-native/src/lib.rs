@@ -55,11 +55,14 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             commands::is_notification_access_enabled,
             commands::open_notification_access_settings,
             commands::open_app_info_settings,
+            commands::open_autostart_settings,
             commands::is_battery_optimization_ignored,
             commands::request_battery_optimization,
             commands::peek_pending_native_alerts,
             commands::ack_pending_native_alerts,
             commands::native_platform_info,
+            commands::sync_bank_sms,
+            commands::trigger_haptic,
         ])
         .setup(|app, api| {
             #[cfg(target_os = "android")]

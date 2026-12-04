@@ -171,22 +171,74 @@ class PeceNotificationListenerService : NotificationListenerService() {
         )
 
         private val BANK_KEYWORD_PATTERN = Regex(
-            """(?:debited|credited|a/c|acct|account|upi|bank|vpa|imps|neft|rtgs|spent|paid|withdrawn|deposited|refunded|txn|transaction|mandate|sip)""",
+            """(?:debited|credited|a/c|acct|account|upi|utr|bank|vpa|imps|neft|rtgs|spent|paid|withdrawn|deposited|refunded|txn|transaction|mandate|sip|avl\s*bal|available\s*bal)""",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val BANK_SMS_STRONG_CUE_PATTERN = Regex(
+            """(?:a/c|acct|\bx+\d{3,6}\b|upi|utr|neft|imps|rtgs|avl\s*bal|available\s*bal|debited|credited|withdrawn|spent\s+(?:rs|inr|₹)|paid\s+(?:rs|inr|₹|to))""",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val URL_SPAM_PATTERN = Regex(
+            """(?:https?://|bit\.ly/|tinyurl\.com/|wa\.me/|\bclick\s+here\b|\btap\s+here\b|\bdownload\s+app\b)""",
             RegexOption.IGNORE_CASE
         )
 
         private val IGNORE_PATTERN = Regex(
-            """\b(otp|one[\s-]*time[\s-]*password|verification[\s-]*code|do[\s-]+not[\s-]+share|mpin|cvv|has\s+requested|requesting|collect\s+request|cashback|offer|win|reward|declined|failed|unsuccessful|insufficient|available\s+balance|avail\s+bal|e-statement|due\s+on|reminder)\b""",
+            """\b(otp|one[\s-]*time[\s-]*password|verification[\s-]*code|do[\s-]+not[\s-]+share|mpin|cvv|has\s+requested|requesting|collect\s+request|pre[\s-]*approved|loan|apply\s+now|grab|claim\s+now|credit\s+limit|disbursal|instant\s+cash|wallet\s+bonus|cashback|offer|win|reward|congratulations|kyc\s+update|verify\s+now|declined|failed|unsuccessful|insufficient|due\s+on|reminder)\b""",
             RegexOption.IGNORE_CASE
         )
 
-        private fun formatIstIso(epochMs: Long): String {
+        private val PURE_BALANCE_PATTERN = Regex(
+            """\b(available\s+balance|avail\s+bal|e-statement)\b""",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val ACTION_VERB_PATTERN = Regex(
+            """\b(debited|credited|spent|paid|withdrawn|deposited|refunded)\b""",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val PERSONAL_PHONE_SENDER_PATTERN = Regex("""^\+?\d{8,15}$""")
+
+        internal fun hasSpamOrNoise(combined: String): Boolean {
+            if (URL_SPAM_PATTERN.containsMatchIn(combined) || IGNORE_PATTERN.containsMatchIn(combined)) {
+                return true
+            }
+            if (PURE_BALANCE_PATTERN.containsMatchIn(combined) && !ACTION_VERB_PATTERN.containsMatchIn(combined)) {
+                return true
+            }
+            return false
+        }
+
+        internal fun isAuthenticTransactionAlert(combined: String, requireBankCue: Boolean): Boolean {
+            if (hasSpamOrNoise(combined)) return false
+            if (!AMOUNT_PATTERN.containsMatchIn(combined)) return false
+            if (requireBankCue && !BANK_KEYWORD_PATTERN.containsMatchIn(combined)) return false
+            return true
+        }
+
+        internal fun isAuthenticBankSmsInboxMessage(sender: String, body: String): Boolean {
+            val cleanSender = sender.trim()
+            val cleanBody = body.trim()
+            if (cleanBody.isEmpty()) return false
+            // Reject personal 10-digit/international phone numbers and DLT -P promo headers
+            if (PERSONAL_PHONE_SENDER_PATTERN.matches(cleanSender)) return false
+            if (cleanSender.uppercase(Locale.US).endsWith("-P")) return false
+            val combined = "$cleanSender · $cleanBody"
+            if (hasSpamOrNoise(combined)) return false
+            if (!AMOUNT_PATTERN.containsMatchIn(cleanBody)) return false
+            return BANK_SMS_STRONG_CUE_PATTERN.containsMatchIn(cleanBody)
+        }
+
+        internal fun formatIstIso(epochMs: Long): String {
             val sdf = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'+05:30'", Locale.US)
             sdf.timeZone = TimeZone.getTimeZone("Asia/Kolkata")
             return sdf.format(Date(epochMs))
         }
 
-        private fun sha256Short(input: String): String {
+        internal fun sha256Short(input: String): String {
             val bytes = MessageDigest.getInstance("SHA-256").digest(input.toByteArray())
             return bytes.take(12).joinToString("") { "%02x".format(it) }
         }
@@ -225,10 +277,8 @@ class PeceNotificationListenerService : NotificationListenerService() {
             .joinToString(" · ")
         if (combined.isEmpty()) return false
 
-        // Strict local privacy guard before storage
-        if (IGNORE_PATTERN.containsMatchIn(combined)) return false
-        if (!AMOUNT_PATTERN.containsMatchIn(combined)) return false
-        if (isSmsApp && !BANK_KEYWORD_PATTERN.containsMatchIn(combined)) return false
+        // Strict local 3-layer privacy & anti-loan/spam guard before storage
+        if (!isAuthenticTransactionAlert(combined, isSmsApp)) return false
 
         val dedupeKey = sha256Short("$pkg|$msgTimeMs|$cleanTitle|$cleanBody")
         val payload = JSONObject()

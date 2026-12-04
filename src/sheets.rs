@@ -194,6 +194,21 @@ fn open_scan_paste_fallback_sheet() {
     );
 }
 
+fn upi_app_selector_pills(target_id: &str, selected: &str) -> String {
+    render_pill_strip(
+        target_id,
+        &[
+            ("phonepe", "PhonePe"),
+            ("gpay", "GPay"),
+            ("paytm", "Paytm"),
+            ("bhim", "BHIM"),
+            ("system", "Ask"),
+        ],
+        selected,
+        false,
+    )
+}
+
 pub fn open_qr_review_sheet(qr: ParsedUpiQr) {
     let (inferred_cat, _, _) = infer_category_and_brand(
         &qr.payee_name,
@@ -202,9 +217,12 @@ pub fn open_qr_review_sheet(qr: ParsedUpiQr) {
         TxnKind::Expense,
     );
     let default_cat = match inferred_cat {
-        Category::Food | Category::Travel | Category::Shopping | Category::Entertainment | Category::Bills => {
-            inferred_cat.as_str()
-        }
+        Category::Food
+        | Category::Travel
+        | Category::Shopping
+        | Category::Entertainment
+        | Category::Bills
+        | Category::Health => inferred_cat.as_str(),
         _ => "Food",
     };
 
@@ -215,6 +233,11 @@ pub fn open_qr_review_sheet(qr: ParsedUpiQr) {
         r#"<span class="verified-pill">Verified Merchant</span>"#
     } else {
         r#"<span class="status-pill">Personal UPI</span>"#
+    };
+    let p2p_note = if qr.is_verified_merchant {
+        String::new()
+    } else {
+        r#"<p class="bottom-sheet__subtitle">Personal UPI ID · If PhonePe declines unsigned intents, tap Paytm/BHIM or paste copied ID</p>"#.to_string()
     };
 
     let amount_block = if let (true, Some(locked_paise)) = (qr.has_locked_amount, qr.amount_paise) {
@@ -257,6 +280,7 @@ pub fn open_qr_review_sheet(qr: ParsedUpiQr) {
             ("Travel", "Travel"),
             ("Shopping", "Shopping"),
             ("Bills", "Bills"),
+            ("Health", "Health"),
             ("Entertainment", "Entertainment"),
             ("Other", "Other"),
         ],
@@ -264,6 +288,8 @@ pub fn open_qr_review_sheet(qr: ParsedUpiQr) {
         true,
     );
 
+    let preferred_upi = store::with_state(|s| s.settings.preferred_upi_app.clone());
+    let upi_pills = upi_app_selector_pills("qr-pay-upi-app", &preferred_upi);
     let note_prefill = escape_html(&qr.note);
     let preview_impact = category_impact_line(
         Category::from_lossy(default_cat),
@@ -284,8 +310,10 @@ pub fn open_qr_review_sheet(qr: ParsedUpiQr) {
           </div>
           {verified_badge}
         </div>
+        {p2p_note}
         <form class="sheet-form" id="qr-pay-form">
           {amount_block}
+          <div class="sheet-label">Pay with{upi_pills}</div>
           <div class="sheet-label">Category{cat_pills}</div>
           <label class="sheet-label">Note
             <input class="sheet-input" id="qr-pay-note" type="text" value="{note_prefill}" placeholder="Add a note (optional)">
@@ -440,7 +468,7 @@ pub fn open_ingest_sheet(active_tab: &str) {
         r#"
         <div class="sheet-tabs" role="tablist">
           <button class="{}" type="button" data-ingest-tab="manual">Manual</button>
-          <button class="{}" type="button" data-ingest-tab="csv">Import CSV</button>
+          <button class="{}" type="button" data-ingest-tab="csv">Import Statement</button>
         </div>
         "#,
         tab_cls("manual"),
@@ -452,9 +480,10 @@ pub fn open_ingest_sheet(active_tab: &str) {
           <div class="sheet-form">
             <label class="sheet-file-card">
               <span class="sheet-item-title">Select Bank or UPI Statement</span>
-              <span class="bottom-sheet__subtitle">Supports .csv and .txt exports · Processed 100% on-device</span>
-              <input id="csv-file-input" type="file" accept=".csv,.txt">
+              <span class="bottom-sheet__subtitle">Supports .pdf (SBI/HDFC/ICICI/Axis), .csv &amp; .txt · Processed 100% on-device</span>
+              <input id="csv-file-input" type="file" accept=".pdf,.csv,.txt,application/pdf,text/csv">
             </label>
+            <button class="sheet-btn-primary pressable" type="button" data-sheet-action="sync-bank-sms">Sync Bank SMS (Last 30 Days)</button>
           </div>
         "#
         .to_string(),
@@ -549,6 +578,9 @@ fn render_autotrack_sheet(info_opt: Option<NativePlatformInfo>) {
         .unwrap_or(false);
     let pending_cnt = info_opt.as_ref().map(|i| i.pending_alert_count).unwrap_or(0);
 
+    let preferred_upi = store::with_state(|s| s.settings.preferred_upi_app.clone());
+    let upi_pills = upi_app_selector_pills("autotrack-upi-app", &preferred_upi);
+
     let html = if is_android {
         let notif_lbl = if notif_enabled { "Active" } else { "Off" };
         let notif_dot = if notif_enabled { "is-active" } else { "is-warn" };
@@ -573,31 +605,38 @@ fn render_autotrack_sheet(info_opt: Option<NativePlatformInfo>) {
             r#"
             <div class="approval-card">
               {status_pill}
-              <p class="bottom-sheet__subtitle">Reads GPay, PhonePe, Paytm, bank apps &amp; SMS locally. OTPs, promos and collect requests are discarded on-device.</p>
+              <p class="bottom-sheet__subtitle">Reads GPay, PhonePe, Paytm, bank apps &amp; SMS locally. OTPs, loan bait, and links are blocked on-device.</p>
               <div class="approval-kv"><span>Notification Access</span><span><em class="status-dot {notif_dot}" style="display:inline-block;margin-right:6px;"></em>{notif_lbl}</span></div>
               <div class="approval-kv"><span>Background Service</span><span>{service_lbl}</span></div>
               <div class="approval-kv"><span>Battery Optimization</span><span><em class="status-dot {battery_dot}" style="display:inline-block;margin-right:6px;"></em>{battery_lbl}</span></div>
             </div>
             <div class="sheet-form">
+              <div class="sheet-label">Default UPI App{upi_pills}</div>
+              <button class="sheet-btn-crimson pressable" type="button" data-sheet-action="sync-bank-sms">Sync Bank SMS (Last 30 Days)</button>
               <button class="sheet-btn-compact pressable" type="button" data-sheet-action="open-app-info">1. Allow Restricted Settings (App Info)</button>
               <button class="sheet-btn-compact pressable" type="button" data-sheet-action="open-notif-settings">2. Enable Notification Access</button>
               <button class="sheet-btn-compact pressable" type="button" data-sheet-action="request-battery-opt">3. Disable Battery Optimization</button>
+              <button class="sheet-btn-compact pressable" type="button" data-sheet-action="open-autostart-settings">4. Allow Background Autostart (MIUI / OEM)</button>
               {sync_btn}
             </div>
             "#
         )
     } else {
-        r#"
-        <div class="approval-card">
-          <span class="status-pill"><span class="status-dot is-active"></span>iOS Privacy Protection</span>
-          <p class="bottom-sheet__subtitle">Apple iOS prevents third-party apps from reading bank SMS or UPI notifications in the background.</p>
-          <div class="approval-kv"><span>Bank logins required</span><span>None (0)</span></div>
-          <div class="approval-kv"><span>Scan &amp; Pay logging</span><span>1-tap return confirmation</span></div>
-          <div class="approval-kv"><span>Android Auto-Track</span><span>Full background listener + UTR merge</span></div>
-        </div>
-        <button class="sheet-btn-primary pressable" type="button" data-sheet-action="open-scan-from-autotrack">Open Scan &amp; Pay</button>
-        "#
-        .to_string()
+        format!(
+            r#"
+            <div class="approval-card">
+              <span class="status-pill"><span class="status-dot is-active"></span>iOS Privacy Protection</span>
+              <p class="bottom-sheet__subtitle">Apple iOS prevents third-party apps from reading bank SMS or UPI notifications in the background.</p>
+              <div class="approval-kv"><span>Bank logins required</span><span>None (0)</span></div>
+              <div class="approval-kv"><span>Scan &amp; Pay logging</span><span>1-tap return confirmation</span></div>
+              <div class="approval-kv"><span>Android Auto-Track</span><span>Full background listener + SMS sync</span></div>
+            </div>
+            <div class="sheet-form">
+              <div class="sheet-label">Preferred UPI App{upi_pills}</div>
+              <button class="sheet-btn-primary pressable" type="button" data-sheet-action="open-scan-from-autotrack">Open Scan &amp; Pay</button>
+            </div>
+            "#
+        )
     };
 
     show_sheet(
@@ -845,7 +884,8 @@ fn start_upi_payment_flow(
         });
         let _ = store::persist_state_confirmed().await;
         let att_for_ui = attempt.clone();
-        store::invoke_native_launch_upi(launch_uri, move |launched, mode, copied_vpa, err| {
+        let preferred_app = store::with_state(|s| s.settings.preferred_upi_app.clone());
+        store::invoke_native_launch_upi(launch_uri, preferred_app, move |launched, mode, copied_vpa, err| {
             if launched {
                 close_sheet();
                 if copied_vpa.is_some() {
@@ -882,24 +922,57 @@ fn wire_csv_file_input() {
         let Some(file) = files.item(0) else {
             return;
         };
+        let filename = file.name();
+        let lower_name = filename.to_ascii_lowercase();
         let Ok(reader) = FileReader::new() else {
             return;
         };
         let r_clone = reader.clone();
-        let onload = Closure::<dyn FnMut(Event)>::new(move |_| {
-            if let Ok(res) = r_clone.result() {
-                if let Some(txt) = res.as_string() {
-                    let outcome = store::mutate_state(|s| s.ingest_csv_text(&txt));
-                    sync_all_views();
-                    refresh_activity_filter();
-                    close_sheet();
-                    toast(&outcome.message);
+        if lower_name.ends_with(".pdf") {
+            toast("Extracting PDF statement locally...");
+            let onload = Closure::<dyn FnMut(Event)>::new(move |_| {
+                if let Ok(res) = r_clone.result() {
+                    let arr = js_sys::Uint8Array::new(&res);
+                    let bytes = arr.to_vec();
+                    let fname_inner = filename.clone();
+                    store::invoke_import_statement_bytes(filename.clone(), bytes, move |res| {
+                        match res {
+                            Ok(text) => {
+                                let outcome = store::mutate_state(|s| {
+                                    s.ingest_statement_text(&text, &fname_inner)
+                                });
+                                sync_all_views();
+                                refresh_activity_filter();
+                                close_sheet();
+                                toast(&outcome.message);
+                            }
+                            Err(err) => {
+                                toast(&err);
+                            }
+                        }
+                    });
                 }
-            }
-        });
-        reader.set_onload(Some(onload.as_ref().unchecked_ref()));
-        onload.forget();
-        let _ = reader.read_as_text(&file);
+            });
+            reader.set_onload(Some(onload.as_ref().unchecked_ref()));
+            onload.forget();
+            let _ = reader.read_as_array_buffer(&file);
+        } else {
+            let onload = Closure::<dyn FnMut(Event)>::new(move |_| {
+                if let Ok(res) = r_clone.result() {
+                    if let Some(txt) = res.as_string() {
+                        let outcome =
+                            store::mutate_state(|s| s.ingest_statement_text(&txt, &filename));
+                        sync_all_views();
+                        refresh_activity_filter();
+                        close_sheet();
+                        toast(&outcome.message);
+                    }
+                }
+            });
+            reader.set_onload(Some(onload.as_ref().unchecked_ref()));
+            onload.forget();
+            let _ = reader.read_as_text(&file);
+        }
     });
     let _ = inp.add_event_listener_with_callback("change", cb.as_ref().unchecked_ref());
     cb.forget();
@@ -954,6 +1027,9 @@ pub fn wire_modals() {
                     }
                 }
                 let _ = btn.class_list().add_1("is-active");
+                if target_id == "qr-pay-upi-app" || target_id == "autotrack-upi-app" {
+                    store::mutate_state(|s| s.set_preferred_upi_app(&val));
+                }
                 return;
             }
 
@@ -1095,6 +1171,30 @@ pub fn wire_modals() {
                     "request-battery-opt" => {
                         haptic_impact("light");
                         store::invoke_request_battery_optimization();
+                    }
+                    "open-autostart-settings" => {
+                        haptic_impact("light");
+                        store::invoke_open_autostart_settings();
+                    }
+                    "sync-bank-sms" => {
+                        haptic_impact("light");
+                        store::invoke_sync_bank_sms(30, |res| match res {
+                            Ok((true, _, scanned, added, patched)) => {
+                                sync_all_views();
+                                refresh_activity_filter();
+                                close_sheet();
+                                toast(&format!(
+                                    "Scanned {scanned} SMS: {added} imported, {patched} matched."
+                                ));
+                            }
+                            Ok((false, true, _, _, _)) => {
+                                toast("Allow SMS permission in Android prompt, then tap Sync Bank SMS again.");
+                            }
+                            Ok((false, false, _, _, _)) => {
+                                toast("Enable SMS permission in App Settings to sync Bank SMS.");
+                            }
+                            Err(err) => toast(&err),
+                        });
                     }
                     "open-scan-from-autotrack" => {
                         haptic_impact("light");

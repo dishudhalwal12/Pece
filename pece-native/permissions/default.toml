@@ -6,9 +6,12 @@ permissions = [
   "allow-is-notification-access-enabled",
   "allow-open-notification-access-settings",
   "allow-open-app-info-settings",
+  "allow-open-autostart-settings",
   "allow-is-battery-optimization-ignored",
   "allow-request-battery-optimization",
   "allow-peek-pending-native-alerts",
   "allow-ack-pending-native-alerts",
   "allow-native-platform-info",
+  "allow-sync-bank-sms",
+  "allow-trigger-haptic",
 ]

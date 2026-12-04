@@ -4,6 +4,7 @@ use crate::{PeceNativeExt, Result};
 use crate::models::{
     AckAlertsRequest, AckAlertsResponse, BoolFlagResponse, LaunchUpiRequest, LaunchUpiResponse,
     NativePlatformInfo, OpenSettingsResponse, PeekAlertsResponse, ScanQrResponse,
+    SyncBankSmsRequest, SyncBankSmsResponse, TriggerHapticRequest, TriggerHapticResponse,
 };
 
 #[command]
@@ -15,8 +16,10 @@ pub(crate) async fn scan_upi_qr<R: Runtime>(app: AppHandle<R>) -> Result<ScanQrR
 pub(crate) async fn launch_upi_intent<R: Runtime>(
     app: AppHandle<R>,
     uri: String,
+    preferred_app: Option<String>,
 ) -> Result<LaunchUpiResponse> {
-    app.pece_native().launch_upi_intent(LaunchUpiRequest { uri })
+    app.pece_native()
+        .launch_upi_intent(LaunchUpiRequest { uri, preferred_app })
 }
 
 #[command]
@@ -38,6 +41,13 @@ pub(crate) async fn open_app_info_settings<R: Runtime>(
     app: AppHandle<R>,
 ) -> Result<OpenSettingsResponse> {
     app.pece_native().open_app_info_settings()
+}
+
+#[command]
+pub(crate) async fn open_autostart_settings<R: Runtime>(
+    app: AppHandle<R>,
+) -> Result<OpenSettingsResponse> {
+    app.pece_native().open_autostart_settings()
 }
 
 #[command]
@@ -75,4 +85,21 @@ pub(crate) async fn native_platform_info<R: Runtime>(
     app: AppHandle<R>,
 ) -> Result<NativePlatformInfo> {
     app.pece_native().native_platform_info()
+}
+
+#[command]
+pub(crate) async fn sync_bank_sms<R: Runtime>(
+    app: AppHandle<R>,
+    days: Option<u32>,
+) -> Result<SyncBankSmsResponse> {
+    app.pece_native().sync_bank_sms(SyncBankSmsRequest { days })
+}
+
+#[command]
+pub(crate) async fn trigger_haptic<R: Runtime>(
+    app: AppHandle<R>,
+    style: String,
+) -> Result<TriggerHapticResponse> {
+    app.pece_native()
+        .trigger_haptic(TriggerHapticRequest { style })
 }

@@ -9,11 +9,14 @@ Default permissions for the Pece native mobile bridge.
 - `allow-is-notification-access-enabled`
 - `allow-open-notification-access-settings`
 - `allow-open-app-info-settings`
+- `allow-open-autostart-settings`
 - `allow-is-battery-optimization-ignored`
 - `allow-request-battery-optimization`
 - `allow-peek-pending-native-alerts`
 - `allow-ack-pending-native-alerts`
 - `allow-native-platform-info`
+- `allow-sync-bank-sms`
+- `allow-trigger-haptic`
 
 ## Permission Table
 
@@ -209,6 +212,32 @@ Denies the open_app_info_settings command without any pre-configured scope.
 <tr>
 <td>
 
+`pece-native:allow-open-autostart-settings`
+
+</td>
+<td>
+
+Enables the open_autostart_settings command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`pece-native:deny-open-autostart-settings`
+
+</td>
+<td>
+
+Denies the open_autostart_settings command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `pece-native:allow-open-notification-access-settings`
 
 </td>
@@ -306,6 +335,58 @@ Enables the scan_upi_qr command without any pre-configured scope.
 <td>
 
 Denies the scan_upi_qr command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`pece-native:allow-sync-bank-sms`
+
+</td>
+<td>
+
+Enables the sync_bank_sms command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`pece-native:deny-sync-bank-sms`
+
+</td>
+<td>
+
+Denies the sync_bank_sms command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`pece-native:allow-trigger-haptic`
+
+</td>
+<td>
+
+Enables the trigger_haptic command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`pece-native:deny-trigger-haptic`
+
+</td>
+<td>
+
+Denies the trigger_haptic command without any pre-configured scope.
 
 </td>
 </tr>
