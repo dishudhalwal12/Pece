@@ -1,0 +1,10 @@
+[default]
+description = "Default permissions for the Pece native mobile bridge."
+permissions = [
+  "allow-scan-upi-qr",
+  "allow-launch-upi-intent",
+  "allow-is-notification-access-enabled",
+  "allow-open-notification-access-settings",
+  "allow-drain-pending-native-alerts",
+  "allow-native-platform-info",
+]

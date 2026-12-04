@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 
+use serde::Deserialize;
 use pece_core::seed::default_seed_state;
 use pece_core::types::{AgentRunResult, CopilotState, PendingApproval, PeriodWindow};
 use wasm_bindgen::prelude::*;
@@ -202,7 +203,7 @@ pub fn polish_answer_with_gemini_if_configured(
             return;
         };
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(polished) = val
+                if let Some(polished) = val
                 .pointer("/candidates/0/content/parts/0/text")
                 .and_then(|v| v.as_str())
             {
@@ -212,5 +213,192 @@ pub fn polish_answer_with_gemini_if_configured(
                 }
             }
         }
+    });
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeScanQrResponse {
+    pub raw_value: Option<String>,
+    #[serde(default)]
+    pub cancelled: bool,
+    #[serde(default)]
+    pub unavailable_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeLaunchUpiResponse {
+    #[serde(default)]
+    pub launched: bool,
+    #[serde(default)]
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub struct NativePlatformInfo {
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default)]
+    pub has_qr_scanner: bool,
+    #[serde(default)]
+    pub has_notification_listener: bool,
+    #[serde(default)]
+    pub notification_access_enabled: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NativeAlertPayload {
+    raw_text: String,
+    #[serde(default)]
+    source_app: String,
+    #[serde(default)]
+    timestamp: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DrainAlertsResponse {
+    #[serde(default)]
+    alerts: Vec<NativeAlertPayload>,
+}
+
+fn parse_js_value<T: for<'de> Deserialize<'de>>(val: JsValue) -> Option<T> {
+    let json_str = js_sys::JSON::stringify(&val).ok()?.as_string()?;
+    serde_json::from_str::<T>(&json_str).ok()
+}
+
+pub fn invoke_native_scan_qr(
+    on_result: impl FnOnce(Option<String>, bool, Option<String>) + 'static,
+) {
+    if !has_tauri_internals() {
+        on_result(None, false, Some("web_preview".into()));
+        return;
+    }
+    spawn_local(async move {
+        let empty = js_sys::Object::new();
+        match invoke_tauri_async("plugin:pece-native|scan_upi_qr", empty.into()).await {
+            Ok(val) => {
+                if let Some(parsed) = parse_js_value::<NativeScanQrResponse>(val) {
+                    on_result(parsed.raw_value, parsed.cancelled, parsed.unavailable_reason);
+                } else {
+                    on_result(None, false, Some("parse_error".into()));
+                }
+            }
+            Err(err) => {
+                let msg = err.as_string().unwrap_or_else(|| "scanner_unavailable".into());
+                on_result(None, false, Some(msg));
+            }
+        }
+    });
+}
+
+pub fn invoke_native_launch_upi(
+    uri: String,
+    on_done: impl FnOnce(bool, String) + 'static,
+) {
+    if !has_tauri_internals() {
+        on_done(false, "web_preview".into());
+        return;
+    }
+    spawn_local(async move {
+        let payload = serde_json::json!({ "uri": uri });
+        let Ok(js_str) = serde_json::to_string(&payload) else {
+            on_done(false, "serialize_error".into());
+            return;
+        };
+        let Ok(js_val) = js_sys::JSON::parse(&js_str) else {
+            on_done(false, "json_error".into());
+            return;
+        };
+        match invoke_tauri_async("plugin:pece-native|launch_upi_intent", js_val).await {
+            Ok(val) => {
+                if let Some(parsed) = parse_js_value::<NativeLaunchUpiResponse>(val) {
+                    on_done(parsed.launched, parsed.mode);
+                } else {
+                    on_done(false, "parse_error".into());
+                }
+            }
+            Err(_) => on_done(false, "unavailable".into()),
+        }
+    });
+}
+
+pub fn invoke_native_platform_info(on_done: impl FnOnce(NativePlatformInfo) + 'static) {
+    if !has_tauri_internals() {
+        on_done(NativePlatformInfo {
+            platform: "web".into(),
+            has_qr_scanner: false,
+            has_notification_listener: false,
+            notification_access_enabled: false,
+        });
+        return;
+    }
+    spawn_local(async move {
+        let empty = js_sys::Object::new();
+        match invoke_tauri_async("plugin:pece-native|native_platform_info", empty.into()).await {
+            Ok(val) => {
+                if let Some(info) = parse_js_value::<NativePlatformInfo>(val) {
+                    on_done(info);
+                } else {
+                    on_done(NativePlatformInfo::default());
+                }
+            }
+            Err(_) => on_done(NativePlatformInfo::default()),
+        }
+    });
+}
+
+pub fn invoke_open_notification_settings() {
+    if !has_tauri_internals() {
+        return;
+    }
+    spawn_local(async move {
+        let empty = js_sys::Object::new();
+        let _ = invoke_tauri_async("plugin:pece-native|open_notification_access_settings", empty.into()).await;
+    });
+}
+
+pub fn drain_and_ingest_native_alerts(on_done: impl FnOnce(usize, usize) + 'static) {
+    if !has_tauri_internals() {
+        on_done(0, 0);
+        return;
+    }
+    spawn_local(async move {
+        let empty = js_sys::Object::new();
+        let Ok(val) =
+            invoke_tauri_async("plugin:pece-native|drain_pending_native_alerts", empty.into()).await
+        else {
+            on_done(0, 0);
+            return;
+        };
+        let Some(resp) = parse_js_value::<DrainAlertsResponse>(val) else {
+            on_done(0, 0);
+            return;
+        };
+        if resp.alerts.is_empty() {
+            on_done(0, 0);
+            return;
+        }
+        let mut added = 0usize;
+        let mut patched = 0usize;
+        mutate_state(|state| {
+            for a in &resp.alerts {
+                let payload = serde_json::json!({
+                    "rawText": a.raw_text,
+                    "sourceApp": a.source_app,
+                    "timestamp": a.timestamp,
+                });
+                if let Ok(json) = serde_json::to_string(&payload) {
+                    let outcome = state.ingest_or_patch_alert(&json, pece_core::types::TxnSource::UpiAlert);
+                    added += outcome.accepted;
+                    patched += outcome.patched_existing;
+                }
+            }
+        });
+        on_done(added, patched);
     });
 }

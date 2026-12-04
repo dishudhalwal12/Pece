@@ -97,9 +97,48 @@ pub struct Transaction {
     pub confidence: Confidence,
     pub needs_review: bool,
     pub idempotency_key: String,
+    #[serde(default)]
+    pub utr: String,
     pub occurred_at_ist: String,
     pub notes: String,
     pub brand_key: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum PaymentAttemptStatus {
+    Pending,
+    UserConfirmed,
+    Patched,
+    Cancelled,
+}
+
+impl PaymentAttemptStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "PENDING",
+            Self::UserConfirmed => "USER_CONFIRMED",
+            Self::Patched => "PATCHED",
+            Self::Cancelled => "CANCELLED",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaymentAttempt {
+    pub id: String,
+    pub raw_qr_payload: Option<String>,
+    pub payee_vpa: String,
+    pub payee_name: String,
+    pub amount_paise: i64,
+    pub category: Category,
+    #[serde(default)]
+    pub note: String,
+    pub is_verified_merchant: bool,
+    pub status: PaymentAttemptStatus,
+    pub linked_txn_id: Option<String>,
+    pub created_at_ist: String,
+    pub updated_at_ist: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -196,6 +235,8 @@ pub struct AgentRunRecord {
 pub struct CopilotState {
     pub reference_now_ist: String,
     pub transactions: Vec<Transaction>,
+    #[serde(default)]
+    pub payment_attempts: Vec<PaymentAttempt>,
     pub merchant_mappings: Vec<MerchantMapping>,
     pub budgets: Vec<Budget>,
     pub reminders: Vec<Reminder>,
@@ -335,6 +376,8 @@ pub struct IngestOutcome {
     pub blocked_otp: usize,
     pub blocked_promo: usize,
     pub deduplicated: usize,
+    #[serde(default)]
+    pub patched_existing: usize,
     pub flagged_duplicates: usize,
     pub routed_to_inbox: usize,
     pub isolated_investments: usize,

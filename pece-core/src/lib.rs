@@ -7,10 +7,14 @@ pub mod types;
 #[cfg(test)]
 mod tests {
     use crate::agents::{apply_approval, check_hard_policy_refusal, reject_approval, run_orchestrator};
-    use crate::parser::{parse_upi_or_sms_alert, run_privacy_noise_guard, GuardVerdict};
+    use crate::parser::{
+        parse_upi_or_sms_alert, parse_upi_qr, resolve_upi_launch_uri, run_privacy_noise_guard,
+        GuardVerdict,
+    };
     use crate::seed::default_seed_state;
     use crate::types::{
-        ApprovalAction, Category, LoopStage, OutboxStatus, PendingApproval, TxnKind, TxnSource,
+        ApprovalAction, Category, LoopStage, OutboxStatus, PaymentAttemptStatus, PendingApproval,
+        TxnKind, TxnSource,
     };
 
     #[test]
@@ -257,5 +261,112 @@ mod tests {
             .find(|t| t.title.contains("Gourmet Dinner"))
             .expect("Gourmet Dinner imported");
         assert!(gourmet.is_anomaly_flag);
+    }
+
+    #[test]
+    fn upi_qr_parser_preserves_signed_merchant_payload_and_builds_p2p_uri() {
+        let signed = "upi://pay?pa=bluetokai@okicici&pn=Blue%20Tokai%20Coffee&am=280.00&cu=INR&mc=5814&tr=BT20261204&orgid=159002&sign=MEUCIQD9signed";
+        let qr = parse_upi_qr(signed).expect("Signed merchant QR should parse");
+        assert!(qr.is_verified_merchant);
+        assert!(qr.has_locked_amount);
+        assert_eq!(qr.amount_paise, Some(28_000));
+        assert_eq!(qr.payee_vpa, "bluetokai@okicici");
+        assert_eq!(resolve_upi_launch_uri(Some(&qr), &qr.payee_vpa, &qr.payee_name, 28_000, ""), signed);
+
+        let p2p = "upi://pay?pa=rahul@okaxis&pn=Rahul%20Sharma&cu=INR";
+        let p2p_qr = parse_upi_qr(p2p).expect("P2P QR should parse");
+        assert!(!p2p_qr.is_verified_merchant);
+        assert!(!p2p_qr.has_locked_amount);
+        let built = resolve_upi_launch_uri(Some(&p2p_qr), "rahul@okaxis", "Rahul Sharma", 45_000, "Dinner");
+        assert!(built.starts_with("upi://pay?pa=rahul%40okaxis"));
+        assert!(built.contains("am=450.00"));
+        assert!(built.contains("cu=INR"));
+    }
+
+    #[test]
+    fn payment_attempt_and_cross_source_auto_patch_prevent_duplicates() {
+        let mut state = default_seed_state();
+        let initial_len = state.transactions.len();
+
+        // 1. Flow A: Scan -> Confirm -> Bank SMS patches UTR without double-logging
+        let att1 = state.create_payment_attempt(
+            Some("upi://pay?pa=bluetokai@okicici&pn=Blue%20Tokai&am=280.00&mc=5814&sign=abc".into()),
+            "bluetokai@okicici",
+            "Blue Tokai",
+            28_000,
+            Category::Food,
+            "Latte",
+            true,
+        );
+        assert!(state.latest_pending_attempt_within_15m().is_some());
+        let logged = state
+            .confirm_payment_attempt(&att1.id)
+            .expect("Confirmation logs txn");
+        assert_eq!(state.transactions.len(), initial_len + 1);
+        assert!(state.latest_pending_attempt_within_15m().is_none());
+
+        let sms_patch = state.ingest_or_patch_alert(
+            "{\"rawText\":\"HDFC Bank: Rs.280.00 debited to bluetokai@okicici via UPI Ref 551122334455\",\"sourceApp\":\"HDFC SMS\"}",
+            TxnSource::UpiAlert,
+        );
+        assert_eq!(sms_patch.accepted, 0);
+        assert_eq!(sms_patch.patched_existing, 1);
+        assert_eq!(state.transactions.len(), initial_len + 1);
+        let patched_txn = state
+            .transactions
+            .iter()
+            .find(|t| t.id == logged.id)
+            .expect("Patched txn present");
+        assert_eq!(patched_txn.utr, "551122334455");
+
+        // 2. Flow B: Background alert beats user return -> patches Pending attempt & suppresses prompt
+        let att2 = state.create_payment_attempt(
+            None,
+            "swiggy@axisbank",
+            "Swiggy",
+            34_000,
+            Category::Food,
+            "Lunch",
+            true,
+        );
+        let bg_alert = state.ingest_or_patch_alert(
+            "{\"rawText\":\"Paid Rs.340.00 to Swiggy via UPI Ref 771122334455\",\"sourceApp\":\"GPay\"}",
+            TxnSource::UpiAlert,
+        );
+        assert_eq!(bg_alert.accepted, 1);
+        assert_eq!(bg_alert.patched_existing, 1);
+        assert!(state.latest_pending_attempt_within_15m().is_none());
+        let att2_after = state
+            .payment_attempts
+            .iter()
+            .find(|a| a.id == att2.id)
+            .unwrap();
+        assert_eq!(att2_after.status, PaymentAttemptStatus::Patched);
+        // Confirming afterwards returns existing txn cleanly without creating duplicate
+        let count_before = state.transactions.len();
+        assert!(state.confirm_payment_attempt(&att2.id).is_some());
+        assert_eq!(state.transactions.len(), count_before);
+
+        // 3. Flow C: Cross-source merge (GPay no-UTR + Bank SMS with UTR within 3m)
+        let gpay_only = state.ingest_or_patch_alert(
+            "{\"rawText\":\"Paid ₹190.00 to Zepto via GPay\",\"sourceApp\":\"GPay\"}",
+            TxnSource::UpiAlert,
+        );
+        assert_eq!(gpay_only.accepted, 1);
+        let count_after_gpay = state.transactions.len();
+
+        let bank_followup = state.ingest_or_patch_alert(
+            "{\"rawText\":\"ICICI Bank: Rs.190.00 debited for UPI Zepto Ref 990011223344\",\"sourceApp\":\"ICICI SMS\"}",
+            TxnSource::UpiAlert,
+        );
+        assert_eq!(bank_followup.accepted, 0);
+        assert_eq!(bank_followup.patched_existing, 1);
+        assert_eq!(state.transactions.len(), count_after_gpay);
+
+        // 4. Word-boundary guard allows "Kotak" while blocking "OTP"
+        assert!(matches!(
+            run_privacy_noise_guard("Kotak Bank: Rs.150.00 debited to Zomato Ref 123456789012"),
+            GuardVerdict::Allow
+        ));
     }
 }

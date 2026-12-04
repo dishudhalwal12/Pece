@@ -4,7 +4,8 @@ use crate::parser::{
 };
 use crate::types::{
     BudgetUsage, Category, CheckInSummary, Confidence, CopilotState, IngestOutcome,
-    MerchantMapping, OutboxItem, OutboxStatus, PeriodWindow, Transaction, TxnKind, TxnSource,
+    MerchantMapping, OutboxItem, OutboxStatus, PaymentAttempt, PaymentAttemptStatus,
+    PeriodWindow, Transaction, TxnKind, TxnSource,
 };
 
 pub fn parse_ist_minutes(ts: &str) -> Option<i64> {
@@ -232,6 +233,151 @@ impl CopilotState {
     }
 
     pub fn ingest_raw_alert(&mut self, raw_input: &str, source: TxnSource) -> IngestOutcome {
+        self.ingest_or_patch_alert(raw_input, source)
+    }
+
+    pub fn create_payment_attempt(
+        &mut self,
+        raw_qr_payload: Option<String>,
+        payee_vpa: &str,
+        payee_name: &str,
+        amount_paise: i64,
+        category: Category,
+        note: &str,
+        is_verified_merchant: bool,
+    ) -> PaymentAttempt {
+        let idx = self.payment_attempts.len() + 1;
+        let clean_vpa = payee_vpa.trim().to_ascii_lowercase();
+        let clean_name = if payee_name.trim().is_empty() {
+            clean_vpa.clone()
+        } else {
+            payee_name.trim().to_string()
+        };
+        let hash = sha256_hex(&format!(
+            "attempt:{idx}:{clean_vpa}:{amount_paise}:{}",
+            self.reference_now_ist
+        ));
+        let attempt = PaymentAttempt {
+            id: format!("pay_{idx}_{}", &hash[..6]),
+            raw_qr_payload,
+            payee_vpa: clean_vpa,
+            payee_name: clean_name,
+            amount_paise,
+            category,
+            note: note.trim().to_string(),
+            is_verified_merchant,
+            status: PaymentAttemptStatus::Pending,
+            linked_txn_id: None,
+            created_at_ist: self.reference_now_ist.clone(),
+            updated_at_ist: self.reference_now_ist.clone(),
+        };
+        self.payment_attempts.insert(0, attempt.clone());
+        attempt
+    }
+
+    pub fn latest_pending_attempt_within_15m(&self) -> Option<&PaymentAttempt> {
+        let now_min = parse_ist_minutes(&self.reference_now_ist);
+        self.payment_attempts.iter().find(|att| {
+            if att.status != PaymentAttemptStatus::Pending {
+                return false;
+            }
+            match (now_min, parse_ist_minutes(&att.created_at_ist)) {
+                (Some(n), Some(c)) => (n - c).abs() <= 15,
+                _ => true,
+            }
+        })
+    }
+
+    pub fn confirm_payment_attempt(&mut self, attempt_id: &str) -> Option<Transaction> {
+        let pos = self
+            .payment_attempts
+            .iter()
+            .position(|a| a.id == attempt_id)?;
+        let att = self.payment_attempts[pos].clone();
+
+        if att.status == PaymentAttemptStatus::Cancelled {
+            return None;
+        }
+        if let Some(ref linked_id) = att.linked_txn_id {
+            if let Some(existing) = self.transactions.iter().find(|t| t.id == *linked_id) {
+                return Some(existing.clone());
+            }
+        }
+
+        let clean_title = if att.payee_name.trim().is_empty() {
+            att.payee_vpa.clone()
+        } else {
+            att.payee_name.clone()
+        };
+        let (_, brand_key, _) =
+            infer_category_and_brand(&clean_title, &clean_title, &att.payee_vpa, TxnKind::Expense);
+        let idx = self.transactions.len() + 1;
+        let idem = sha256_hex(&format!("payment_attempt:{}:{idx}", att.id));
+        let note_text = if att.note.trim().is_empty() {
+            format!("UPI payment to {} · awaiting bank ref", att.payee_vpa)
+        } else {
+            att.note.clone()
+        };
+        let txn = Transaction {
+            id: format!("txn_upi_{idx}_{}", &idem[..6]),
+            title: clean_title.clone(),
+            merchant: clean_title,
+            vpa: att.payee_vpa.clone(),
+            amount_paise: att.amount_paise,
+            txn_kind: TxnKind::Expense,
+            category: att.category,
+            source: TxnSource::Manual,
+            is_autopay: false,
+            is_duplicate_flag: false,
+            is_anomaly_flag: self.is_amount_anomaly_params(att.category, att.amount_paise),
+            confidence: Confidence::High,
+            needs_review: false,
+            idempotency_key: idem,
+            utr: String::new(),
+            occurred_at_ist: self.reference_now_ist.clone(),
+            notes: note_text,
+            brand_key,
+        };
+        self.transactions.insert(0, txn.clone());
+        self.refresh_budget_alert_flags();
+
+        self.payment_attempts[pos].status = PaymentAttemptStatus::UserConfirmed;
+        self.payment_attempts[pos].linked_txn_id = Some(txn.id.clone());
+        self.payment_attempts[pos].updated_at_ist = self.reference_now_ist.clone();
+        Some(txn)
+    }
+
+    pub fn cancel_payment_attempt(&mut self, attempt_id: &str) -> bool {
+        let Some(att) = self
+            .payment_attempts
+            .iter_mut()
+            .find(|a| a.id == attempt_id)
+        else {
+            return false;
+        };
+        if att.status == PaymentAttemptStatus::Pending {
+            att.status = PaymentAttemptStatus::Cancelled;
+            att.updated_at_ist = self.reference_now_ist.clone();
+            return true;
+        }
+        false
+    }
+
+    fn is_amount_anomaly_params(&self, category: Category, amount_paise: i64) -> bool {
+        let samples: Vec<i64> = self
+            .transactions
+            .iter()
+            .filter(|t| t.txn_kind == TxnKind::Expense && t.category == category)
+            .map(|t| t.amount_paise)
+            .collect();
+        if samples.is_empty() {
+            return amount_paise >= 350_000;
+        }
+        let avg = samples.iter().sum::<i64>() as f64 / samples.len() as f64;
+        (amount_paise as f64) > (avg * 1.8) && amount_paise >= 150_000
+    }
+
+    pub fn ingest_or_patch_alert(&mut self, raw_input: &str, source: TxnSource) -> IngestOutcome {
         match parse_upi_or_sms_alert(raw_input, &self.merchant_mappings, &self.reference_now_ist) {
             Err(GuardVerdict::BlockOtp(reason)) => {
                 self.privacy_stats.otps_blocked_count += 1;
@@ -240,6 +386,7 @@ impl CopilotState {
                     blocked_otp: 1,
                     blocked_promo: 0,
                     deduplicated: 0,
+                    patched_existing: 0,
                     flagged_duplicates: 0,
                     routed_to_inbox: 0,
                     isolated_investments: 0,
@@ -254,6 +401,7 @@ impl CopilotState {
                     blocked_otp: 0,
                     blocked_promo: 1,
                     deduplicated: 0,
+                    patched_existing: 0,
                     flagged_duplicates: 0,
                     routed_to_inbox: 0,
                     isolated_investments: 0,
@@ -266,6 +414,7 @@ impl CopilotState {
                 blocked_otp: 0,
                 blocked_promo: 0,
                 deduplicated: 0,
+                patched_existing: 0,
                 flagged_duplicates: 0,
                 routed_to_inbox: 0,
                 isolated_investments: 0,
@@ -274,21 +423,223 @@ impl CopilotState {
             },
             Err(GuardVerdict::Allow) => unreachable!("Allow cannot be returned as Err"),
             Ok(parsed) => {
+                let source_app = parsed.source_app.clone();
                 let kind = parsed.txn_kind;
-                let txn = parsed_alert_to_transaction(parsed, source, self.transactions.len() + 1);
-                let title = txn.title.clone();
-                let (added, was_dup, was_review) = self.insert_checked_transaction(txn);
+                let mut candidate =
+                    parsed_alert_to_transaction(parsed, source, self.transactions.len() + 1);
+                let cand_min = parse_ist_minutes(&candidate.occurred_at_ist);
+
+                // Check 1: Exact idempotency_key OR non-empty matching UTR -> silent patch/dedupe.
+                if let Some(ex) = self.transactions.iter_mut().find(|ex| {
+                    ex.idempotency_key == candidate.idempotency_key
+                        || (!candidate.utr.is_empty() && ex.utr == candidate.utr)
+                }) {
+                    if ex.utr.is_empty() && !candidate.utr.is_empty() {
+                        ex.utr = candidate.utr.clone();
+                    }
+                    if ex.vpa.is_empty() && !candidate.vpa.is_empty() {
+                        ex.vpa = candidate.vpa.clone();
+                    }
+                    return IngestOutcome {
+                        accepted: 0,
+                        blocked_otp: 0,
+                        blocked_promo: 0,
+                        deduplicated: 1,
+                        patched_existing: 0,
+                        flagged_duplicates: 0,
+                        routed_to_inbox: 0,
+                        isolated_investments: 0,
+                        isolated_transfers: 0,
+                        message: "Already recorded (verified reference match).".into(),
+                    };
+                }
+
+                // Check 2: Match open/confirmed PaymentAttempt (±10 min, exact amount, same payee/VPA).
+                if candidate.txn_kind == TxnKind::Expense {
+                    let att_idx = self.payment_attempts.iter().position(|att| {
+                        let open = att.status == PaymentAttemptStatus::Pending
+                            || att.status == PaymentAttemptStatus::UserConfirmed;
+                        if !open || att.amount_paise != candidate.amount_paise {
+                            return false;
+                        }
+                        let within_10m = match (cand_min, parse_ist_minutes(&att.created_at_ist)) {
+                            (Some(cm), Some(am)) => (cm - am).abs() <= 10,
+                            _ => true,
+                        };
+                        within_10m
+                            && payees_match(
+                                &att.payee_vpa,
+                                &att.payee_name,
+                                &candidate.vpa,
+                                &candidate.merchant,
+                            )
+                    });
+
+                    if let Some(pos) = att_idx {
+                        let att = self.payment_attempts[pos].clone();
+                        if att.status == PaymentAttemptStatus::UserConfirmed {
+                            if let Some(ref linked_id) = att.linked_txn_id {
+                                if let Some(ex) =
+                                    self.transactions.iter_mut().find(|t| t.id == *linked_id)
+                                {
+                                    if !candidate.utr.is_empty() {
+                                        ex.utr = candidate.utr.clone();
+                                    }
+                                    if ex.vpa.is_empty() && !candidate.vpa.is_empty() {
+                                        ex.vpa = candidate.vpa.clone();
+                                    }
+                                    ex.source = source;
+                                    ex.is_duplicate_flag = false;
+                                    ex.needs_review = false;
+                                    ex.confidence = Confidence::High;
+                                    let channel = if source_app.is_empty() {
+                                        "bank alert".to_string()
+                                    } else {
+                                        source_app.clone()
+                                    };
+                                    ex.notes = if ex.utr.is_empty() {
+                                        format!("Verified via {channel}")
+                                    } else {
+                                        format!("Verified via {channel} · Ref {}", ex.utr)
+                                    };
+                                    let ex_title = ex.title.clone();
+                                    self.payment_attempts[pos].status =
+                                        PaymentAttemptStatus::Patched;
+                                    self.payment_attempts[pos].updated_at_ist =
+                                        candidate.occurred_at_ist.clone();
+                                    return IngestOutcome {
+                                        accepted: 0,
+                                        blocked_otp: 0,
+                                        blocked_promo: 0,
+                                        deduplicated: 0,
+                                        patched_existing: 1,
+                                        flagged_duplicates: 0,
+                                        routed_to_inbox: 0,
+                                        isolated_investments: 0,
+                                        isolated_transfers: 0,
+                                        message: format!(
+                                            "Verified '{ex_title}' with bank reference."
+                                        ),
+                                    };
+                                }
+                            }
+                        }
+
+                        // Pending PaymentAttempt matched by live alert: enrich and log once as Patched.
+                        if !att.payee_name.trim().is_empty() {
+                            candidate.title = att.payee_name.clone();
+                            candidate.merchant = att.payee_name.clone();
+                        }
+                        if candidate.vpa.is_empty() && !att.payee_vpa.is_empty() {
+                            candidate.vpa = att.payee_vpa.clone();
+                        }
+                        candidate.category = att.category;
+                        candidate.needs_review = false;
+                        candidate.confidence = Confidence::High;
+                        let (_, brand_key, _) = infer_category_and_brand(
+                            &candidate.title,
+                            &candidate.merchant,
+                            &candidate.vpa,
+                            candidate.txn_kind,
+                        );
+                        candidate.brand_key = brand_key;
+                        if !att.note.is_empty() {
+                            candidate.notes = format!("{} · {}", att.note, candidate.notes);
+                        }
+                        let linked_id = candidate.id.clone();
+                        let patched_title = candidate.title.clone();
+                        self.transactions.insert(0, candidate);
+                        self.refresh_budget_alert_flags();
+
+                        self.payment_attempts[pos].status = PaymentAttemptStatus::Patched;
+                        self.payment_attempts[pos].linked_txn_id = Some(linked_id);
+                        self.payment_attempts[pos].updated_at_ist = self.reference_now_ist.clone();
+
+                        return IngestOutcome {
+                            accepted: 1,
+                            blocked_otp: 0,
+                            blocked_promo: 0,
+                            deduplicated: 0,
+                            patched_existing: 1,
+                            flagged_duplicates: 0,
+                            routed_to_inbox: 0,
+                            isolated_investments: 0,
+                            isolated_transfers: 0,
+                            message: format!("Auto-logged verified payment to '{patched_title}'."),
+                        };
+                    }
+                }
+
+                // Check 3: Cross-source merge (e.g., GPay + Bank SMS within ±3m with exact amount
+                // where at least one alert lacks a distinct conflicting UTR).
+                if let Some(ex) = self.transactions.iter_mut().find(|ex| {
+                    if ex.txn_kind != candidate.txn_kind || ex.amount_paise != candidate.amount_paise
+                    {
+                        return false;
+                    }
+                    let compatible_utr =
+                        ex.utr.is_empty() || candidate.utr.is_empty() || ex.utr == candidate.utr;
+                    if !compatible_utr {
+                        return false;
+                    }
+                    let within_3m = match (cand_min, parse_ist_minutes(&ex.occurred_at_ist)) {
+                        (Some(cm), Some(em)) => (cm - em).abs() <= 3,
+                        _ => false,
+                    };
+                    within_3m
+                        && payees_match(&ex.vpa, &ex.merchant, &candidate.vpa, &candidate.merchant)
+                }) {
+                    if ex.utr.is_empty() && !candidate.utr.is_empty() {
+                        ex.utr = candidate.utr.clone();
+                    }
+                    if ex.vpa.is_empty() && !candidate.vpa.is_empty() {
+                        ex.vpa = candidate.vpa.clone();
+                    }
+                    if ex.needs_review && !candidate.needs_review {
+                        ex.title = candidate.title.clone();
+                        ex.merchant = candidate.merchant.clone();
+                        ex.category = candidate.category;
+                        ex.brand_key = candidate.brand_key.clone();
+                        ex.needs_review = false;
+                    }
+                    let channel = if source_app.is_empty() {
+                        "bank alert".to_string()
+                    } else {
+                        source_app
+                    };
+                    if !ex.notes.contains("Merged") {
+                        ex.notes = format!("{} · Merged {channel}", ex.notes);
+                    }
+                    let merged_title = ex.title.clone();
+                    return IngestOutcome {
+                        accepted: 0,
+                        blocked_otp: 0,
+                        blocked_promo: 0,
+                        deduplicated: 0,
+                        patched_existing: 1,
+                        flagged_duplicates: 0,
+                        routed_to_inbox: 0,
+                        isolated_investments: 0,
+                        isolated_transfers: 0,
+                        message: format!("Merged bank alert into '{merged_title}' (no duplicate)."),
+                    };
+                }
+
+                // Check 4: Standalone transaction with 10m duplicate & anomaly checks.
+                let title = candidate.title.clone();
+                let (added, was_dup, was_review) = self.insert_checked_transaction(candidate);
                 if !added {
                     return IngestOutcome {
                         accepted: 0,
                         blocked_otp: 0,
                         blocked_promo: 0,
                         deduplicated: 1,
+                        patched_existing: 0,
                         flagged_duplicates: 0,
                         routed_to_inbox: 0,
                         isolated_investments: 0,
                         isolated_transfers: 0,
-                        message: "Duplicate import skipped cleanly (SHA-256 idempotency).".into(),
+                        message: "Duplicate import skipped cleanly.".into(),
                     };
                 }
                 let mut msg = if was_dup {
@@ -310,6 +661,7 @@ impl CopilotState {
                     blocked_otp: 0,
                     blocked_promo: 0,
                     deduplicated: 0,
+                    patched_existing: 0,
                     flagged_duplicates: usize::from(was_dup),
                     routed_to_inbox: usize::from(was_review),
                     isolated_investments: usize::from(kind == TxnKind::Investment),
@@ -361,6 +713,7 @@ impl CopilotState {
             blocked_otp: 0,
             blocked_promo: skipped_noise,
             deduplicated,
+            patched_existing: 0,
             flagged_duplicates,
             routed_to_inbox,
             isolated_investments,
@@ -404,6 +757,7 @@ impl CopilotState {
             confidence: Confidence::High,
             needs_review: false,
             idempotency_key: idem,
+            utr: String::new(),
             occurred_at_ist: self.reference_now_ist.clone(),
             notes: "Manual entry".into(),
             brand_key,
@@ -420,6 +774,7 @@ impl CopilotState {
             blocked_otp: 0,
             blocked_promo: 0,
             deduplicated: 0,
+            patched_existing: 0,
             flagged_duplicates: 0,
             routed_to_inbox: 0,
             isolated_investments: 0,
@@ -607,4 +962,29 @@ impl CopilotState {
         }
         (synced, failed)
     }
+}
+
+fn normalize_match_token(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn payees_match(a_vpa: &str, a_name: &str, b_vpa: &str, b_name: &str) -> bool {
+    let va = a_vpa.trim().to_ascii_lowercase();
+    let vb = b_vpa.trim().to_ascii_lowercase();
+    if !va.is_empty() && !vb.is_empty() && va == vb {
+        return true;
+    }
+
+    let ha = normalize_match_token(va.split('@').next().unwrap_or(""));
+    let hb = normalize_match_token(vb.split('@').next().unwrap_or(""));
+    let na = normalize_match_token(a_name);
+    let nb = normalize_match_token(b_name);
+
+    let pairs = [(&ha, &hb), (&ha, &nb), (&na, &hb), (&na, &nb)];
+    pairs.iter().any(|(x, y)| {
+        x.len() >= 3 && y.len() >= 3 && (x.contains(y.as_str()) || y.contains(x.as_str()))
+    })
 }

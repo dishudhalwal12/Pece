@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::types::{Category, Confidence, MerchantMapping, Transaction, TxnKind, TxnSource};
@@ -24,19 +24,199 @@ pub struct ParsedAlert {
     pub needs_review: bool,
     pub reference_id: String,
     pub idempotency_key: String,
+    pub source_app: String,
     pub occurred_at_ist: String,
     pub notes: String,
     pub brand_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParsedUpiQr {
+    pub raw_payload: String,
+    pub payee_vpa: String,
+    pub payee_name: String,
+    pub amount_paise: Option<i64>,
+    pub note: String,
+    pub mc: String,
+    pub tr: String,
+    pub orgid: String,
+    pub sign: String,
+    pub is_verified_merchant: bool,
+    pub has_locked_amount: bool,
+    pub launch_uri: String,
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = (bytes[i + 1] as char).to_digit(16);
+            let h2 = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(b)) = (h1, h2) {
+                out.push(((a << 4) | b) as u8);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn encode_uri_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        let ch = *byte as char;
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '~') {
+            out.push(ch);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+pub fn parse_upi_qr(raw: &str) -> Option<ParsedUpiQr> {
+    let trimmed = raw.trim();
+    if !trimmed.to_ascii_lowercase().starts_with("upi://pay") {
+        return None;
+    }
+    let query = trimmed.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let mut payee_vpa = String::new();
+    let mut payee_name = String::new();
+    let mut amount_str = String::new();
+    let mut note = String::new();
+    let mut mc = String::new();
+    let mut tr = String::new();
+    let mut orgid = String::new();
+    let mut sign = String::new();
+
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = percent_decode(v.trim());
+            match key.as_str() {
+                "pa" => payee_vpa = val.to_ascii_lowercase(),
+                "pn" => payee_name = val,
+                "am" => amount_str = val,
+                "tn" => note = val,
+                "mc" => mc = val,
+                "tr" => tr = val,
+                "orgid" => orgid = val,
+                "sign" => sign = val,
+                _ => {}
+            }
+        }
+    }
+
+    if payee_vpa.is_empty() {
+        return None;
+    }
+
+    let amount_paise = if amount_str.trim().is_empty() {
+        None
+    } else {
+        parse_indian_amount_to_paise(&amount_str)
+    };
+    let is_verified_merchant = !mc.is_empty() && mc != "0000" && !sign.is_empty();
+    let has_locked_amount = is_verified_merchant && amount_paise.is_some();
+
+    if payee_name.trim().is_empty() {
+        payee_name = payee_vpa
+            .split('@')
+            .next()
+            .map(clean_title_case)
+            .unwrap_or_else(|| "UPI Merchant".into());
+    }
+
+    let launch_uri = if is_verified_merchant {
+        trimmed.to_string()
+    } else {
+        build_standard_upi_uri(
+            &payee_vpa,
+            &payee_name,
+            amount_paise.unwrap_or(0),
+            &note,
+        )
+    };
+
+    Some(ParsedUpiQr {
+        raw_payload: trimmed.to_string(),
+        payee_vpa,
+        payee_name,
+        amount_paise,
+        note,
+        mc,
+        tr,
+        orgid,
+        sign,
+        is_verified_merchant,
+        has_locked_amount,
+        launch_uri,
+    })
+}
+
+pub fn build_standard_upi_uri(
+    payee_vpa: &str,
+    payee_name: &str,
+    amount_paise: i64,
+    note: &str,
+) -> String {
+    let mut uri = format!(
+        "upi://pay?pa={}&pn={}&cu=INR",
+        encode_uri_component(payee_vpa.trim()),
+        encode_uri_component(payee_name.trim())
+    );
+    if amount_paise > 0 {
+        let rupees = amount_paise / 100;
+        let rem = amount_paise % 100;
+        uri.push_str(&format!("&am={rupees}.{rem:02}"));
+    }
+    if !note.trim().is_empty() {
+        uri.push_str(&format!("&tn={}", encode_uri_component(note.trim())));
+    }
+    uri
+}
+
+pub fn resolve_upi_launch_uri(
+    qr: Option<&ParsedUpiQr>,
+    edited_vpa: &str,
+    edited_name: &str,
+    edited_paise: i64,
+    edited_note: &str,
+) -> String {
+    if let Some(parsed_qr) = qr {
+        if parsed_qr.is_verified_merchant {
+            return parsed_qr.raw_payload.clone();
+        }
+    }
+    build_standard_upi_uri(edited_vpa, edited_name, edited_paise, edited_note)
 }
 
 #[derive(Debug, Deserialize)]
 struct ShortcutPayload {
     #[serde(alias = "rawText", alias = "text")]
     raw_text: String,
-    #[serde(alias = "sourceApp", default)]
+    #[serde(alias = "sourceApp", alias = "packageName", default)]
     source_app: Option<String>,
     #[serde(default)]
     timestamp: Option<String>,
+}
+
+fn contains_word(hay_lower: &str, needle: &str) -> bool {
+    if needle.contains(' ') {
+        return hay_lower.contains(needle);
+    }
+    hay_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == needle)
 }
 
 /// On-device privacy guard executed BEFORE any parsing or storage.
@@ -60,40 +240,41 @@ pub fn run_privacy_noise_guard(raw_text: &str) -> GuardVerdict {
         "valid for 5 min",
         "valid for 10 min",
     ];
-    if OTP_KEYWORDS.iter().any(|k| lower.contains(k)) {
+    if OTP_KEYWORDS.iter().any(|k| contains_word(&lower, k)) {
         return GuardVerdict::BlockOtp("Blocked OTP / verification code before storage");
     }
 
     const COLLECT_AND_PROMO_KEYWORDS: &[&str] = &[
+        "has requested",
+        "requesting",
         "collect request",
         "requested rs",
         "requested ₹",
         "requested inr",
-        "has requested money",
-        "cashback offer",
-        "flat ₹",
-        "flat rs",
-        "win up to",
+        "cashback",
+        "offer",
+        "win",
+        "reward",
         "scratch card",
-        "exclusive offer",
         "use code",
         "coupon",
         "pre-approved loan",
         "loan offer",
         "credit limit increase",
         "e-statement",
+        "due on",
+        "reminder",
         "due reminder",
         "declined",
-        "payment failed",
-        "transaction failed",
-        "could not be processed",
-        "insufficient funds",
-        "available balance is",
+        "failed",
+        "unsuccessful",
+        "insufficient",
+        "available balance",
         "avail bal",
     ];
     if COLLECT_AND_PROMO_KEYWORDS
         .iter()
-        .any(|k| lower.contains(k))
+        .any(|k| contains_word(&lower, k))
     {
         return GuardVerdict::BlockPromo("Blocked promo, collect request, or failed alert");
     }
@@ -554,6 +735,7 @@ pub fn parse_upi_or_sms_alert(
         needs_review,
         reference_id,
         idempotency_key,
+        source_app,
         occurred_at_ist,
         notes: scrubbed_note,
         brand_key,
@@ -576,6 +758,7 @@ pub fn parsed_alert_to_transaction(parsed: ParsedAlert, source: TxnSource, seq: 
         confidence: parsed.confidence,
         needs_review: parsed.needs_review,
         idempotency_key: parsed.idempotency_key,
+        utr: parsed.reference_id,
         occurred_at_ist: parsed.occurred_at_ist,
         notes: parsed.notes,
         brand_key: parsed.brand_key,
@@ -805,6 +988,7 @@ pub fn parse_csv_statement(
             needs_review,
             reference_id: extract_utr_reference(row).unwrap_or_default(),
             idempotency_key: idem_key,
+            source_app: "CSV".into(),
             occurred_at_ist,
             notes: "CSV Statement Import".into(),
             brand_key,

@@ -17,6 +17,7 @@ tauri-build = { version = "2.8.0", features = [] }
 
 [dependencies]
 pece-core = { path = "../pece-core" }
+tauri-plugin-pece-native = { path = "../pece-native" }
 rusqlite = { version = "0.32", features = ["bundled"] }
 tauri = { version = "2.13.0", features = [] }
 tauri-plugin-haptics = "2"

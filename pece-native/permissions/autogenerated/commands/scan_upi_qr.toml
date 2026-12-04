@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-scan-upi-qr"
+description = "Enables the scan_upi_qr command without any pre-configured scope."
+commands.allow = ["scan_upi_qr"]
+
+[[permission]]
+identifier = "deny-scan-upi-qr"
+description = "Denies the scan_upi_qr command without any pre-configured scope."
+commands.deny = ["scan_upi_qr"]

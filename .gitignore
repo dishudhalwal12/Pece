@@ -14,6 +14,14 @@ node_modules/
 src-tauri/gen/apple/Externals/
 src-tauri/gen/apple/build/
 src-tauri/gen/apple/.tauri/
+pece-native/target/
+pece-native/android/build/
+pece-native/android/.tauri/
+src-tauri/gen/android/.gradle/
+src-tauri/gen/android/build/
+src-tauri/gen/android/app/build/
+src-tauri/gen/android/app/src/main/jniLibs/
+src-tauri/gen/android/app/.cxx/
 
 *.apk
 *.ipa

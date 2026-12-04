@@ -3,8 +3,8 @@ use std::path::Path;
 use pece_core::seed::default_seed_state;
 use pece_core::types::{
     AgentRunRecord, AppSettings, Budget, Cadence, Category, Confidence, CopilotState,
-    MerchantMapping, OutboxItem, OutboxStatus, PrivacyStats, Reminder, ReminderStatus,
-    Transaction, TxnKind, TxnSource,
+    MerchantMapping, OutboxItem, OutboxStatus, PaymentAttempt, PaymentAttemptStatus,
+    PrivacyStats, Reminder, ReminderStatus, Transaction, TxnKind, TxnSource,
 };
 use rusqlite::{params, Connection, Result as SqlResult};
 
@@ -54,9 +54,26 @@ impl Database {
                 confidence TEXT NOT NULL,
                 needs_review INTEGER NOT NULL DEFAULT 0,
                 idempotency_key TEXT NOT NULL UNIQUE,
+                utr TEXT NOT NULL DEFAULT '',
                 occurred_at_ist TEXT NOT NULL,
                 notes TEXT NOT NULL DEFAULT '',
                 brand_key TEXT NOT NULL DEFAULT 'upi'
+            );
+
+            CREATE TABLE IF NOT EXISTS payment_attempts (
+                id TEXT PRIMARY KEY,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                raw_qr_payload TEXT,
+                payee_vpa TEXT NOT NULL DEFAULT '',
+                payee_name TEXT NOT NULL DEFAULT '',
+                amount_paise INTEGER NOT NULL,
+                category TEXT NOT NULL,
+                note TEXT NOT NULL DEFAULT '',
+                is_verified_merchant INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL,
+                linked_txn_id TEXT,
+                created_at_ist TEXT NOT NULL,
+                updated_at_ist TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS merchant_mappings (
@@ -123,7 +140,13 @@ impl Database {
                 created_at TEXT NOT NULL
             );
             ",
-        )
+        )?;
+
+        // Idempotent migration for pre-existing on-device SQLite databases.
+        let _ = self
+            .conn
+            .execute("ALTER TABLE transactions ADD COLUMN utr TEXT NOT NULL DEFAULT ''", []);
+        Ok(())
     }
 
     fn seed_if_empty(&mut self) -> SqlResult<()> {
@@ -165,7 +188,7 @@ impl Database {
         )?;
 
         let mut tx_stmt = self.conn.prepare(
-            "SELECT id, title, merchant, vpa, amount_paise, txn_kind, category, source, is_autopay, is_duplicate_flag, is_anomaly_flag, confidence, needs_review, idempotency_key, occurred_at_ist, notes, brand_key FROM transactions ORDER BY sort_order ASC",
+            "SELECT id, title, merchant, vpa, amount_paise, txn_kind, category, source, is_autopay, is_duplicate_flag, is_anomaly_flag, confidence, needs_review, idempotency_key, utr, occurred_at_ist, notes, brand_key FROM transactions ORDER BY sort_order ASC",
         )?;
         let transactions = tx_stmt
             .query_map([], |r| {
@@ -188,9 +211,34 @@ impl Database {
                     confidence: parse_confidence(&conf_s),
                     needs_review: r.get::<_, i64>(12)? != 0,
                     idempotency_key: r.get(13)?,
-                    occurred_at_ist: r.get(14)?,
-                    notes: r.get(15)?,
-                    brand_key: r.get(16)?,
+                    utr: r.get(14)?,
+                    occurred_at_ist: r.get(15)?,
+                    notes: r.get(16)?,
+                    brand_key: r.get(17)?,
+                })
+            })?
+            .collect::<SqlResult<Vec<_>>>()?;
+
+        let mut pa_stmt = self.conn.prepare(
+            "SELECT id, raw_qr_payload, payee_vpa, payee_name, amount_paise, category, note, is_verified_merchant, status, linked_txn_id, created_at_ist, updated_at_ist FROM payment_attempts ORDER BY sort_order ASC",
+        )?;
+        let payment_attempts = pa_stmt
+            .query_map([], |r| {
+                let cat_s: String = r.get(5)?;
+                let status_s: String = r.get(8)?;
+                Ok(PaymentAttempt {
+                    id: r.get(0)?,
+                    raw_qr_payload: r.get(1)?,
+                    payee_vpa: r.get(2)?,
+                    payee_name: r.get(3)?,
+                    amount_paise: r.get(4)?,
+                    category: Category::from_lossy(&cat_s),
+                    note: r.get(6)?,
+                    is_verified_merchant: r.get::<_, i64>(7)? != 0,
+                    status: parse_payment_attempt_status(&status_s),
+                    linked_txn_id: r.get(9)?,
+                    created_at_ist: r.get(10)?,
+                    updated_at_ist: r.get(11)?,
                 })
             })?
             .collect::<SqlResult<Vec<_>>>()?;
@@ -294,6 +342,7 @@ impl Database {
         Ok(CopilotState {
             reference_now_ist,
             transactions,
+            payment_attempts,
             merchant_mappings,
             budgets,
             reminders,
@@ -307,6 +356,7 @@ impl Database {
     pub fn save_state(&mut self, state: &CopilotState) -> SqlResult<()> {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM transactions", [])?;
+        tx.execute("DELETE FROM payment_attempts", [])?;
         tx.execute("DELETE FROM merchant_mappings", [])?;
         tx.execute("DELETE FROM budgets", [])?;
         tx.execute("DELETE FROM reminders", [])?;
@@ -334,7 +384,7 @@ impl Database {
 
         for (idx, t) in state.transactions.iter().enumerate() {
             tx.execute(
-                "INSERT INTO transactions (id, sort_order, title, merchant, vpa, amount_paise, txn_kind, category, source, is_autopay, is_duplicate_flag, is_anomaly_flag, confidence, needs_review, idempotency_key, occurred_at_ist, notes, brand_key) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                "INSERT INTO transactions (id, sort_order, title, merchant, vpa, amount_paise, txn_kind, category, source, is_autopay, is_duplicate_flag, is_anomaly_flag, confidence, needs_review, idempotency_key, utr, occurred_at_ist, notes, brand_key) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
                 params![
                     t.id,
                     idx as i64,
@@ -351,9 +401,31 @@ impl Database {
                     confidence_str(t.confidence),
                     i64::from(t.needs_review),
                     t.idempotency_key,
+                    t.utr,
                     t.occurred_at_ist,
                     t.notes,
                     t.brand_key,
+                ],
+            )?;
+        }
+
+        for (idx, pa) in state.payment_attempts.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO payment_attempts (id, sort_order, raw_qr_payload, payee_vpa, payee_name, amount_paise, category, note, is_verified_merchant, status, linked_txn_id, created_at_ist, updated_at_ist) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    pa.id,
+                    idx as i64,
+                    pa.raw_qr_payload,
+                    pa.payee_vpa,
+                    pa.payee_name,
+                    pa.amount_paise,
+                    pa.category.as_str(),
+                    pa.note,
+                    i64::from(pa.is_verified_merchant),
+                    pa.status.as_str(),
+                    pa.linked_txn_id,
+                    pa.created_at_ist,
+                    pa.updated_at_ist,
                 ],
             )?;
         }
@@ -512,9 +584,19 @@ fn parse_outbox_status(s: &str) -> OutboxStatus {
     }
 }
 
+fn parse_payment_attempt_status(s: &str) -> PaymentAttemptStatus {
+    match s {
+        "USER_CONFIRMED" => PaymentAttemptStatus::UserConfirmed,
+        "PATCHED" => PaymentAttemptStatus::Patched,
+        "CANCELLED" => PaymentAttemptStatus::Cancelled,
+        _ => PaymentAttemptStatus::Pending,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Database;
+    use pece_core::types::{Category, PaymentAttemptStatus, TxnSource};
 
     #[test]
     fn sqlite_seed_and_roundtrip_preserve_balances_and_mappings() {
@@ -534,5 +616,44 @@ mod tests {
             reloaded.privacy_stats.otps_blocked_count,
             loaded.privacy_stats.otps_blocked_count
         );
+    }
+
+    #[test]
+    fn payment_attempt_and_utr_roundtrip_persists_cleanly() {
+        let mut db = Database::open_in_memory().expect("open in-memory sqlite");
+        let mut state = db.load_state().expect("load seed state");
+
+        let att = state.create_payment_attempt(
+            Some("upi://pay?pa=bluetokai@okicici&pn=Blue%20Tokai&am=280.00&mc=5814&sign=abc".into()),
+            "bluetokai@okicici",
+            "Blue Tokai",
+            28_000,
+            Category::Food,
+            "Espresso",
+            true,
+        );
+        let txn = state
+            .confirm_payment_attempt(&att.id)
+            .expect("confirm payment attempt");
+        let outcome = state.ingest_or_patch_alert(
+            "HDFC Bank: Rs.280.00 debited to bluetokai@okicici via UPI Ref 551122334455",
+            TxnSource::UpiAlert,
+        );
+        assert_eq!(outcome.patched_existing, 1);
+
+        db.save_state(&state).expect("save payment attempt state");
+        let reloaded = db.load_state().expect("reload payment attempt state");
+        assert_eq!(reloaded.payment_attempts.len(), 1);
+        assert_eq!(reloaded.payment_attempts[0].status, PaymentAttemptStatus::Patched);
+        assert_eq!(
+            reloaded.payment_attempts[0].linked_txn_id.as_deref(),
+            Some(txn.id.as_str())
+        );
+        let reloaded_txn = reloaded
+            .transactions
+            .iter()
+            .find(|t| t.id == txn.id)
+            .expect("reloaded txn present");
+        assert_eq!(reloaded_txn.utr, "551122334455");
     }
 }

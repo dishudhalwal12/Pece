@@ -111,6 +111,7 @@ pub fn start() {
     wire_outside_dismissal();
     wire_hash_changes();
     sheets::wire_modals();
+    wire_native_lifecycle();
 
     for item in query_all(".activity-item") {
         let _ = item.remove_attribute("hidden");
@@ -121,6 +122,7 @@ pub fn start() {
     store::hydrate_state_async(|| {
         render::sync_all_views();
         refresh_activity_filter();
+        handle_app_resume_sync(false);
     });
     init_splash();
 }
@@ -1249,11 +1251,11 @@ fn wire_wallet_actions() {
             }
             "transfer" => {
                 haptic_impact("light");
-                sheets::open_upi_pay_sheet();
+                sheets::open_send_money_sheet();
             }
             "add-money" => {
                 haptic_impact("light");
-                sheets::open_ingest_sheet("manual");
+                sheets::open_scan_pay_sheet();
             }
             "open-inbox" => {
                 haptic_impact("light");
@@ -1266,11 +1268,11 @@ fn wire_wallet_actions() {
             }
             "add-account" => {
                 haptic_impact("light");
-                sheets::open_ingest_sheet("csv");
+                sheets::open_autotrack_sheet();
             }
             "card-add" => {
                 haptic_impact("light");
-                sheets::open_ingest_sheet("paste");
+                sheets::open_ingest_sheet("manual");
             }
             "composer-attach" => {
                 haptic_impact("light");
@@ -1867,6 +1869,46 @@ fn wire_outside_dismissal() {
 
             if target.closest("#filter-button, #filter-menu").ok().flatten().is_none() {
                 close_filter_menu();
+            }
+        },
+    );
+}
+
+fn handle_app_resume_sync(prompt_pending: bool) {
+    store::drain_and_ingest_native_alerts(move |added, patched| {
+        if added > 0 || patched > 0 {
+            render::sync_all_views();
+            refresh_activity_filter();
+            if patched > 0 {
+                toast("Verified payment auto-matched from alert.");
+            } else if added > 0 {
+                toast(&format!("Synced {added} new UPI alert(s)."));
+            }
+        }
+        if prompt_pending && !sheets::is_sheet_open() {
+            if let Some(att) = store::with_state(|s| s.latest_pending_attempt_within_15m().cloned()) {
+                sheets::open_payment_return_sheet(&att);
+            }
+        }
+    });
+}
+
+fn wire_native_lifecycle() {
+    if let Some(win) = window() {
+        on(win.unchecked_ref::<EventTarget>(), "pece:app-resumed", |_| {
+            handle_app_resume_sync(true);
+        });
+        on(win.unchecked_ref::<EventTarget>(), "pece:alerts-queued", |_| {
+            handle_app_resume_sync(false);
+        });
+    }
+
+    on(
+        document().unchecked_ref::<EventTarget>(),
+        "visibilitychange",
+        |_| {
+            if !document().hidden() {
+                handle_app_resume_sync(true);
             }
         },
     );

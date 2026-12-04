@@ -368,20 +368,21 @@ pub fn sync_profile_hub(state: &CopilotState) {
 
         html.push_str(&format!(
             r#"
-            <p class="hub-section-title">Privacy &amp; Sync Shield</p>
+            <p class="hub-section-title">Auto-Track &amp; Privacy</p>
             <div class="privacy-shield-card">
               <div class="shield-stats">
                 <div class="shield-stat"><p class="shield-stat__val">0</p><p class="shield-stat__lbl">Bank Logins</p></div>
-                <div class="shield-stat"><p class="shield-stat__val">{} / {}</p><p class="shield-stat__lbl">OTPs / Promos</p></div>
-                <div class="shield-stat"><p class="shield-stat__val">{} Q / {} OK</p><p class="shield-stat__lbl">FIFO Outbox</p></div>
+                <div class="shield-stat"><p class="shield-stat__val">{} / {}</p><p class="shield-stat__lbl">Filtered</p></div>
+                <div class="shield-stat"><p class="shield-stat__val">{} Q / {} OK</p><p class="shield-stat__lbl">Pending Sync</p></div>
               </div>
               <div class="shield-actions">
-                <button class="hub-pill hub-pill--crimson pressable" type="button" data-action="retry-outbox">Retry Failed Sync ({})</button>
-                <button class="hub-pill pressable" type="button" data-action="reset-demo">Reset Demo</button>
+                <button class="hub-pill pressable" type="button" data-action="add-account">Auto-Track UPI</button>
+                <button class="hub-pill hub-pill--crimson pressable" type="button" data-action="retry-outbox">Retry Sync ({})</button>
+                <button class="hub-pill pressable" type="button" data-action="reset-demo">Reset</button>
               </div>
               <form class="key-form" id="gemini-key-form">
-                <input class="key-input" id="gemini-key-input" type="password" placeholder="Optional BYOK Gemini API Key (Zero-PII)" value="{masked_key}" aria-label="Optional Gemini API Key">
-                <button class="checkin-btn pressable" type="submit">Save Key</button>
+                <input class="key-input" id="gemini-key-input" type="password" placeholder="Optional Gemini API Key" value="{masked_key}" aria-label="Optional Gemini API Key">
+                <button class="checkin-btn pressable" type="submit">Save</button>
               </form>
             </div>
             "#,

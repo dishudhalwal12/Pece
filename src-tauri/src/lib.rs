@@ -285,6 +285,7 @@ fn dismiss_native_splash(window: tauri::WebviewWindow) {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_haptics::init())
+        .plugin(tauri_plugin_pece_native::init())
         .invoke_handler(tauri::generate_handler![
             dismiss_native_splash,
             load_copilot_state,
