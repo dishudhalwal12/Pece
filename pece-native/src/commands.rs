@@ -2,8 +2,8 @@ use tauri::{AppHandle, Runtime, command};
 
 use crate::{PeceNativeExt, Result};
 use crate::models::{
-    DrainAlertsResponse, LaunchUpiRequest, LaunchUpiResponse, NativePlatformInfo,
-    NotificationAccessResponse, OpenSettingsResponse, ScanQrResponse,
+    AckAlertsRequest, AckAlertsResponse, BoolFlagResponse, LaunchUpiRequest, LaunchUpiResponse,
+    NativePlatformInfo, OpenSettingsResponse, PeekAlertsResponse, ScanQrResponse,
 };
 
 #[command]
@@ -22,7 +22,7 @@ pub(crate) async fn launch_upi_intent<R: Runtime>(
 #[command]
 pub(crate) async fn is_notification_access_enabled<R: Runtime>(
     app: AppHandle<R>,
-) -> Result<NotificationAccessResponse> {
+) -> Result<BoolFlagResponse> {
     app.pece_native().is_notification_access_enabled()
 }
 
@@ -34,10 +34,40 @@ pub(crate) async fn open_notification_access_settings<R: Runtime>(
 }
 
 #[command]
-pub(crate) async fn drain_pending_native_alerts<R: Runtime>(
+pub(crate) async fn open_app_info_settings<R: Runtime>(
     app: AppHandle<R>,
-) -> Result<DrainAlertsResponse> {
-    app.pece_native().drain_pending_native_alerts()
+) -> Result<OpenSettingsResponse> {
+    app.pece_native().open_app_info_settings()
+}
+
+#[command]
+pub(crate) async fn is_battery_optimization_ignored<R: Runtime>(
+    app: AppHandle<R>,
+) -> Result<BoolFlagResponse> {
+    app.pece_native().is_battery_optimization_ignored()
+}
+
+#[command]
+pub(crate) async fn request_battery_optimization<R: Runtime>(
+    app: AppHandle<R>,
+) -> Result<OpenSettingsResponse> {
+    app.pece_native().request_battery_optimization()
+}
+
+#[command]
+pub(crate) async fn peek_pending_native_alerts<R: Runtime>(
+    app: AppHandle<R>,
+) -> Result<PeekAlertsResponse> {
+    app.pece_native().peek_pending_native_alerts()
+}
+
+#[command]
+pub(crate) async fn ack_pending_native_alerts<R: Runtime>(
+    app: AppHandle<R>,
+    alert_ids: Vec<String>,
+) -> Result<AckAlertsResponse> {
+    app.pece_native()
+        .ack_pending_native_alerts(AckAlertsRequest { alert_ids })
 }
 
 #[command]

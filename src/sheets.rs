@@ -7,10 +7,11 @@ use pece_core::parser::{
 };
 use pece_core::types::{
     format_inr, format_inr_signed, Category, PaymentAttempt, PendingApproval, ReminderStatus,
-    TxnKind, TxnSource,
+    TxnKind,
 };
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::spawn_local;
 use web_sys::{Element, Event, FileReader, HtmlInputElement, HtmlTextAreaElement};
 
 use crate::render::{escape_html, sync_all_views};
@@ -153,7 +154,7 @@ fn category_impact_line(cat: Category, amt_paise: i64) -> String {
 /* ─────────────────────────── 1. Scan & Pay (UPI QR) ─────────────────────────── */
 
 pub fn open_scan_pay_sheet() {
-    store::invoke_native_scan_qr(|raw_opt, cancelled, _reason| {
+    store::invoke_native_scan_qr(|raw_opt, cancelled, reason| {
         if cancelled {
             return;
         }
@@ -162,70 +163,34 @@ pub fn open_scan_pay_sheet() {
                 open_qr_review_sheet(qr);
                 return;
             }
-            toast("That QR code is not a valid UPI payment code.");
+            toast("Scanned QR is not a valid UPI payment code.");
+            return;
         }
-        open_scan_viewfinder_sheet();
+        if let Some(ref r) = reason {
+            if !r.ends_with("_fallback") && r != "web_preview" {
+                toast("Camera scanner unavailable — paste UPI QR link below.");
+            }
+        }
+        open_scan_paste_fallback_sheet();
     });
 }
 
-pub fn open_scan_viewfinder_sheet() {
-    let presets = [
-        (
-            "Blue Tokai Coffee",
-            "bluetokai@okicici · Verified Merchant QR",
-            "₹280.00",
-            "upi://pay?pa=bluetokai@okicici&pn=Blue%20Tokai%20Coffee&am=280.00&cu=INR&mc=5814&tr=BT20261204&orgid=159002&sign=MEUCIQD9signed",
-        ),
-        (
-            "Swiggy",
-            "swiggy@axisbank · Verified Merchant QR",
-            "₹485.00",
-            "upi://pay?pa=swiggy@axisbank&pn=Swiggy&am=485.00&cu=INR&mc=5812&tr=SWG99821&orgid=159001&sign=MEUCIQSwiggySigned",
-        ),
-        (
-            "Rahul Sharma",
-            "rahul.sharma@okaxis · Personal UPI QR",
-            "Enter ₹",
-            "upi://pay?pa=rahul.sharma@okaxis&pn=Rahul%20Sharma&cu=INR",
-        ),
-    ];
-
-    let mut preset_html = String::new();
-    for (name, meta, amt, uri) in presets {
-        preset_html.push_str(&format!(
-            r#"
-            <button class="qr-preset-card pressable" type="button" data-demo-qr="{}">
-              <div>
-                <p class="qr-preset-title">{name}</p>
-                <p class="qr-preset-sub">{meta}</p>
-              </div>
-              <span class="qr-preset-amt">{amt}</span>
-            </button>
-            "#,
-            escape_html(uri)
-        ));
-    }
-
-    let html = format!(
-        r#"
-        <div class="qr-viewfinder" aria-hidden="true">
-          <div class="qr-reticle"><span class="qr-scan-beam"></span></div>
-          <p class="qr-viewfinder-caption">Ready for UPI QR · Instant merchant verification</p>
-        </div>
-        <span class="sheet-label">Demo UPI QR Codes</span>
-        <div class="qr-preset-list">{preset_html}</div>
-        <form class="sheet-form" id="qr-paste-form">
-          <label class="sheet-label">Or paste upi://pay link
-            <input class="sheet-input" id="qr-raw-input" type="text" placeholder="upi://pay?pa=merchant@okicici&pn=Merchant&am=250.00">
-          </label>
-          <button class="sheet-btn-primary pressable" type="submit">Continue</button>
-        </form>
-        "#
-    );
+fn open_scan_paste_fallback_sheet() {
+    let html = r#"
+      <div class="sheet-info-note">
+        Live camera QR scanning runs via Google Play Services on Android. On iOS or desktop, paste any <strong>upi://pay?...</strong> QR link below to pay or log cleanly.
+      </div>
+      <form class="sheet-form" id="qr-paste-form">
+        <label class="sheet-label">UPI Payment Link
+          <textarea class="sheet-textarea" id="qr-raw-input" placeholder="upi://pay?pa=merchant@okicici&pn=Merchant&am=250.00&cu=INR" required></textarea>
+        </label>
+        <button class="sheet-btn-primary pressable" type="submit">Continue</button>
+      </form>
+    "#;
     show_sheet(
         "Scan & Pay",
-        "Point camera at any PhonePe, GPay or BharatPe QR",
-        &html,
+        "Parse any PhonePe, GPay or BharatPe UPI QR link",
+        html,
     );
 }
 
@@ -339,22 +304,6 @@ pub fn open_qr_review_sheet(qr: ParsedUpiQr) {
 /* ─────────────────────────── 2. Send Money & Confirm ─────────────────────────── */
 
 pub fn open_send_money_sheet() {
-    let quick_payees = [
-        ("Blue Tokai", "bluetokai@okicici", "Food"),
-        ("Clave Vance", "clave@okaxis", "Transfer"),
-        ("Jamie", "jamie@okhdfcbank", "Transfer"),
-    ];
-    let mut chips = String::new();
-    for (name, vpa, cat) in quick_payees {
-        chips.push_str(&format!(
-            r#"<button class="sheet-sample-chip pressable" type="button" data-quick-payee="{}" data-quick-vpa="{}" data-quick-cat="{}">{}</button>"#,
-            escape_html(name),
-            escape_html(vpa),
-            escape_html(cat),
-            escape_html(name)
-        ));
-    }
-
     let cat_pills = render_pill_strip(
         "send-cat",
         &[
@@ -370,20 +319,19 @@ pub fn open_send_money_sheet() {
 
     let html = format!(
         r#"
-        <div class="sheet-sample-row">{chips}</div>
         <form class="sheet-form" id="send-money-form">
           <div class="hero-amount-wrap">
             <div class="hero-amount-row">
               <span class="hero-amount-currency">₹</span>
-              <input class="hero-amount-input" id="send-amount" type="text" inputmode="decimal" value="250.00" placeholder="0.00" required>
+              <input class="hero-amount-input" id="send-amount" type="text" inputmode="decimal" placeholder="0.00" required>
             </div>
             <span class="hero-amount-caption">Transfer amount</span>
           </div>
           <label class="sheet-label">Recipient UPI ID
-            <input class="sheet-input" id="send-vpa" type="text" value="bluetokai@okicici" placeholder="name@okicici or phone@upi" required>
+            <input class="sheet-input" id="send-vpa" type="text" placeholder="name@okicici or phone@upi" required>
           </label>
-          <label class="sheet-label">Name
-            <input class="sheet-input" id="send-name" type="text" value="Blue Tokai" placeholder="Recipient name" required>
+          <label class="sheet-label">Recipient Name
+            <input class="sheet-input" id="send-name" type="text" placeholder="Full name or merchant" required>
           </label>
           <div class="sheet-label">Category{cat_pills}</div>
           <label class="sheet-label">Note
@@ -393,7 +341,7 @@ pub fn open_send_money_sheet() {
         </form>
         "#
     );
-    show_sheet("Send Money", "Pay by UPI ID or contact", &html);
+    show_sheet("Send Money", "Pay any UPI ID directly", &html);
 }
 
 fn open_send_confirm_sheet(draft: SendDraft) {
@@ -460,7 +408,7 @@ pub fn open_payment_return_sheet(att: &PaymentAttempt) {
             <span class="hero-amount-currency">₹</span>
             <span class="hero-amount-locked">{}</span>
           </div>
-          <span class="hero-amount-caption">Log if completed in your UPI app — bank alert attaches Ref later</span>
+          <span class="hero-amount-caption">Confirm once completed — delayed bank SMS attaches Ref cleanly</span>
         </div>
         <div class="sheet-row">
           <button class="sheet-btn-ghost pressable" type="button" data-cancel-attempt="{id_esc}">Not Paid</button>
@@ -471,48 +419,12 @@ pub fn open_payment_return_sheet(att: &PaymentAttempt) {
     );
     show_sheet(
         &format!("Paid {amt_str} to {}?", name_esc),
-        "One confirmation prevents duplicate entries",
+        "One tap prevents duplicate entries",
         &html,
     );
 }
 
-fn open_waiting_upi_return_sheet(att: &PaymentAttempt) {
-    let id_esc = escape_html(&att.id);
-    let name_esc = escape_html(&att.payee_name);
-    let vpa_esc = escape_html(&att.payee_vpa);
-    let amt_str = format_inr(att.amount_paise);
-    let amt_plain = format!("{:.2}", att.amount_paise as f64 / 100.0);
-
-    let sim_sms = serde_json::json!({
-        "rawText": format!("HDFC Bank: Rs.{amt_plain} debited to {} via UPI Ref 519876543210", att.payee_vpa),
-        "sourceApp": "HDFC SMS",
-    })
-    .to_string();
-
-    let html = format!(
-        r#"
-        <div class="approval-card">
-          <span class="status-pill"><span class="status-dot is-active"></span>Payment session created</span>
-          <div class="approval-kv"><span>Payee</span><span>{name_esc} ({vpa_esc})</span></div>
-          <div class="approval-kv"><span>Amount</span><span>{amt_str}</span></div>
-          <div class="approval-kv"><span>Auto-Track</span><span>Matches bank Ref within 10 min</span></div>
-        </div>
-        <div class="sheet-row">
-          <button class="sheet-btn-ghost pressable" type="button" data-cancel-attempt="{id_esc}">Not Paid</button>
-          <button class="sheet-btn-primary pressable" type="button" data-confirm-attempt="{id_esc}">Log Payment</button>
-        </div>
-        <button class="sheet-btn-ghost pressable" type="button" data-simulate-live-alert="{}">Simulate Bank SMS Arrival</button>
-        "#,
-        escape_html(&sim_sms)
-    );
-    show_sheet(
-        &format!("Paid {amt_str} to {}?", name_esc),
-        "Complete in your UPI app, or verify below",
-        &html,
-    );
-}
-
-/* ─────────────────────────── 3. Add Expense (Manual / CSV / Alert) ─────────────────────────── */
+/* ─────────────────────────── 3. Add Expense (Manual / Import CSV) ─────────────────────────── */
 
 pub fn open_ingest_sheet(active_tab: &str) {
     let tab_cls = |name: &str| {
@@ -528,12 +440,10 @@ pub fn open_ingest_sheet(active_tab: &str) {
         <div class="sheet-tabs" role="tablist">
           <button class="{}" type="button" data-ingest-tab="manual">Manual</button>
           <button class="{}" type="button" data-ingest-tab="csv">Import CSV</button>
-          <button class="{}" type="button" data-ingest-tab="paste">Test Alert</button>
         </div>
         "#,
         tab_cls("manual"),
-        tab_cls("csv"),
-        tab_cls("paste")
+        tab_cls("csv")
     );
 
     let panel = match active_tab {
@@ -541,27 +451,10 @@ pub fn open_ingest_sheet(active_tab: &str) {
           <div class="sheet-form">
             <label class="sheet-file-card">
               <span class="sheet-item-title">Select Bank or UPI Statement</span>
-              <span class="bottom-sheet__subtitle">Supports .csv and .txt exports · 100% on-device</span>
+              <span class="bottom-sheet__subtitle">Supports .csv and .txt exports · Processed 100% on-device</span>
               <input id="csv-file-input" type="file" accept=".csv,.txt">
             </label>
-            <button class="sheet-btn-primary pressable" type="button" data-sheet-action="sample-csv">Import Sample Statement</button>
           </div>
-        "#
-        .to_string(),
-        "paste" => r#"
-          <form class="sheet-form" id="alert-paste-form">
-            <span class="status-pill"><span class="status-dot is-active"></span>OTPs &amp; promos discarded locally</span>
-            <div class="sheet-sample-row">
-              <button class="sheet-sample-chip pressable" type="button" data-sample-alert="HDFC Bank: Rs.485.00 debited to Swiggy via UPI Ref 988112233445">HDFC Debit SMS</button>
-              <button class="sheet-sample-chip pressable" type="button" data-sample-alert="Paid ₹280.00 to Blue Tokai via GPay">GPay Alert</button>
-              <button class="sheet-sample-chip pressable" type="button" data-sample-alert="HDFC Bank: 482910 is your OTP to verify card. Do not share.">Blocked OTP</button>
-              <button class="sheet-sample-chip pressable" type="button" data-sample-alert="INR 5,000.00 debited to Zerodha ICCL SIP Ref 881122334455">Zerodha SIP</button>
-            </div>
-            <label class="sheet-label">Paste Bank SMS or UPI Notification
-              <textarea class="sheet-textarea" id="alert-paste-input" placeholder="e.g. Paid ₹280.00 to Blue Tokai via GPay"></textarea>
-            </label>
-            <button class="sheet-btn-primary pressable" type="submit">Process Alert</button>
-          </form>
         "#
         .to_string(),
         _ => {
@@ -641,68 +534,74 @@ fn render_autotrack_sheet(info_opt: Option<NativePlatformInfo>) {
         .as_ref()
         .map(|i| i.has_notification_listener)
         .unwrap_or(false);
-    let enabled = info_opt
+    let notif_enabled = info_opt
         .as_ref()
         .map(|i| i.notification_access_enabled)
         .unwrap_or(false);
+    let battery_ok = info_opt
+        .as_ref()
+        .map(|i| i.battery_optimization_ignored)
+        .unwrap_or(false);
+    let service_connected = info_opt
+        .as_ref()
+        .map(|i| i.service_connected)
+        .unwrap_or(false);
+    let pending_cnt = info_opt.as_ref().map(|i| i.pending_alert_count).unwrap_or(0);
 
-    let (status_badge, body_copy, primary_action) = if is_android && enabled {
-        (
-            r#"<span class="status-pill"><span class="status-dot is-active"></span>Auto-Track Active</span>"#,
-            "Reading GPay, PhonePe, Paytm & Bank SMS alerts locally. OTPs and offers are ignored.",
-            r#"<button class="sheet-btn-primary pressable" type="button" data-sheet-action="drain-native-alerts">Sync Queued Alerts</button>"#,
-        )
-    } else if is_android {
-        (
-            r#"<span class="status-pill"><span class="status-dot is-warn"></span>Permission Needed</span>"#,
-            "Enable Notification Access once so Pece automatically logs and matches UPI payments offline.",
-            r#"<button class="sheet-btn-primary pressable" type="button" data-sheet-action="open-notif-settings">Enable Notification Access</button>"#,
+    let html = if is_android {
+        let notif_lbl = if notif_enabled { "Active" } else { "Off" };
+        let notif_dot = if notif_enabled { "is-active" } else { "is-warn" };
+        let battery_lbl = if battery_ok { "Unrestricted" } else { "Restricted" };
+        let battery_dot = if battery_ok { "is-active" } else { "is-warn" };
+        let service_lbl = if service_connected { "Connected" } else { "Standby" };
+        let status_pill = if notif_enabled && battery_ok {
+            r#"<span class="status-pill"><span class="status-dot is-active"></span>Auto-Track Ready</span>"#
+        } else {
+            r#"<span class="status-pill"><span class="status-dot is-warn"></span>Setup Required</span>"#
+        };
+        let sync_btn = if pending_cnt > 0 {
+            format!(
+                r#"<button class="sheet-btn-primary pressable" type="button" data-sheet-action="drain-native-alerts">Sync {pending_cnt} Pending Alert(s)</button>"#
+            )
+        } else {
+            r#"<button class="sheet-btn-primary pressable" type="button" data-sheet-action="drain-native-alerts">Check Queued Alerts</button>"#
+                .to_string()
+        };
+
+        format!(
+            r#"
+            <div class="approval-card">
+              {status_pill}
+              <p class="bottom-sheet__subtitle">Reads GPay, PhonePe, Paytm, bank apps &amp; SMS locally. OTPs, promos and collect requests are discarded on-device.</p>
+              <div class="approval-kv"><span>Notification Access</span><span><em class="status-dot {notif_dot}" style="display:inline-block;margin-right:6px;"></em>{notif_lbl}</span></div>
+              <div class="approval-kv"><span>Background Service</span><span>{service_lbl}</span></div>
+              <div class="approval-kv"><span>Battery Optimization</span><span><em class="status-dot {battery_dot}" style="display:inline-block;margin-right:6px;"></em>{battery_lbl}</span></div>
+            </div>
+            <div class="sheet-form">
+              <button class="sheet-btn-compact pressable" type="button" data-sheet-action="open-app-info">1. Allow Restricted Settings (App Info)</button>
+              <button class="sheet-btn-compact pressable" type="button" data-sheet-action="open-notif-settings">2. Enable Notification Access</button>
+              <button class="sheet-btn-compact pressable" type="button" data-sheet-action="request-battery-opt">3. Disable Battery Optimization</button>
+              {sync_btn}
+            </div>
+            "#
         )
     } else {
-        (
-            r#"<span class="status-pill"><span class="status-dot is-active"></span>iOS Privacy Mode</span>"#,
-            "iOS keeps notifications private across apps. Scan & Pay confirms in 1 tap on return, or test incoming alerts below.",
-            r#"<button class="sheet-btn-primary pressable" type="button" data-sheet-action="open-scan-from-autotrack">Scan &amp; Pay QR</button>"#,
-        )
-    };
-
-    let sample_gpay = r#"{"rawText":"Paid ₹280.00 to Blue Tokai via GPay","sourceApp":"GPay"}"#;
-    let sample_hdfc = r#"{"rawText":"HDFC Bank: Rs.280.00 debited to bluetokai@okicici Ref 512345678901","sourceApp":"HDFC SMS"}"#;
-    let sample_otp = r#"HDFC Bank: 482910 is your OTP to verify card. Do not share."#;
-
-    let html = format!(
         r#"
         <div class="approval-card">
-          {status_badge}
-          <p class="bottom-sheet__subtitle">{body_copy}</p>
+          <span class="status-pill"><span class="status-dot is-active"></span>iOS Privacy Protection</span>
+          <p class="bottom-sheet__subtitle">Apple iOS prevents third-party apps from reading bank SMS or UPI notifications in the background.</p>
           <div class="approval-kv"><span>Bank logins required</span><span>None (0)</span></div>
-          <div class="approval-kv"><span>OTP &amp; promo filter</span><span>On-device pre-check</span></div>
-          <div class="approval-kv"><span>Cross-source merge</span><span>GPay + Bank SMS Ref</span></div>
+          <div class="approval-kv"><span>Scan &amp; Pay logging</span><span>1-tap return confirmation</span></div>
+          <div class="approval-kv"><span>Android Auto-Track</span><span>Full background listener + UTR merge</span></div>
         </div>
-        {primary_action}
-        <span class="sheet-label">Test Incoming Alerts</span>
-        <div class="qr-preset-list">
-          <button class="qr-preset-card pressable" type="button" data-simulate-live-alert="{}">
-            <div><p class="qr-preset-title">GPay Notification</p><p class="qr-preset-sub">Paid ₹280.00 to Blue Tokai</p></div>
-            <span class="qr-preset-amt">Run</span>
-          </button>
-          <button class="qr-preset-card pressable" type="button" data-simulate-live-alert="{}">
-            <div><p class="qr-preset-title">HDFC Bank SMS</p><p class="qr-preset-sub">Attaches Ref 512345678901 without duplicating</p></div>
-            <span class="qr-preset-amt">Run</span>
-          </button>
-          <button class="qr-preset-card pressable" type="button" data-simulate-live-alert="{}">
-            <div><p class="qr-preset-title">Bank OTP SMS</p><p class="qr-preset-sub">Discarded immediately before storage</p></div>
-            <span class="qr-preset-amt">Block</span>
-          </button>
-        </div>
-        "#,
-        escape_html(sample_gpay),
-        escape_html(sample_hdfc),
-        escape_html(sample_otp)
-    );
+        <button class="sheet-btn-primary pressable" type="button" data-sheet-action="open-scan-from-autotrack">Open Scan &amp; Pay</button>
+        "#
+        .to_string()
+    };
+
     show_sheet(
         "Auto-Track UPI",
-        "Zero bank credentials · Matches GPay & Bank SMS",
+        "Zero bank credentials · Matches UPI alerts & Bank SMS",
         &html,
     );
 }
@@ -931,25 +830,35 @@ fn start_upi_payment_flow(
     is_verified_merchant: bool,
     launch_uri: String,
 ) {
-    let attempt = store::mutate_state(|s| {
-        s.create_payment_attempt(
-            raw_qr_payload,
-            &payee_vpa,
-            &payee_name,
-            amount_paise,
-            category,
-            &note,
-            is_verified_merchant,
-        )
-    });
-    let att_for_ui = attempt.clone();
-    store::invoke_native_launch_upi(launch_uri, move |launched, _mode| {
-        if launched {
-            close_sheet();
-            toast("Opening UPI app — Pece will confirm when you return.");
-        } else {
-            open_waiting_upi_return_sheet(&att_for_ui);
-        }
+    spawn_local(async move {
+        let attempt = store::mutate_state(|s| {
+            s.create_payment_attempt(
+                raw_qr_payload,
+                &payee_vpa,
+                &payee_name,
+                amount_paise,
+                category,
+                &note,
+                is_verified_merchant,
+            )
+        });
+        let _ = store::persist_state_confirmed().await;
+        let att_for_ui = attempt.clone();
+        store::invoke_native_launch_upi(launch_uri, move |launched, mode, err| {
+            if launched {
+                close_sheet();
+                toast("Opening UPI app — Pece will confirm when you return.");
+            } else {
+                if mode == "no_upi_app" {
+                    toast("No UPI app installed — confirm manually below if paid elsewhere.");
+                } else if let Some(msg) = err {
+                    if !msg.is_empty() {
+                        toast(&msg);
+                    }
+                }
+                open_payment_return_sheet(&att_for_ui);
+            }
+        });
     });
 }
 
@@ -1024,60 +933,22 @@ pub fn wire_modals() {
                 btn.get_attribute("data-pill-val"),
             ) {
                 haptic_selection();
-                if let Some(inp) = q(&format!("#{target_id}")).and_then(|e| e.dyn_into::<HtmlInputElement>().ok()) {
+                if let Some(inp) =
+                    q(&format!("#{target_id}")).and_then(|e| e.dyn_into::<HtmlInputElement>().ok())
+                {
                     inp.set_value(&val);
                 }
                 if let Some(strip) = btn.parent_element() {
                     if let Ok(list) = strip.query_selector_all(".pill-chip") {
                         for i in 0..list.length() {
-                            if let Some(node) = list.item(i).and_then(|n| n.dyn_into::<Element>().ok()) {
+                            if let Some(node) = list.item(i).and_then(|n| n.dyn_into::<Element>().ok())
+                            {
                                 let _ = node.class_list().remove_1("is-active");
                             }
                         }
                     }
                 }
                 let _ = btn.class_list().add_1("is-active");
-                return;
-            }
-
-            if let Some(qr_raw) = btn.get_attribute("data-demo-qr") {
-                haptic_impact("light");
-                if let Some(qr) = parse_upi_qr(&qr_raw) {
-                    open_qr_review_sheet(qr);
-                } else {
-                    toast("Could not read QR code.");
-                }
-                return;
-            }
-
-            if let (Some(name), Some(vpa)) = (
-                btn.get_attribute("data-quick-payee"),
-                btn.get_attribute("data-quick-vpa"),
-            ) {
-                haptic_selection();
-                if let Some(inp) = q("#send-name").and_then(|e| e.dyn_into::<HtmlInputElement>().ok()) {
-                    inp.set_value(&name);
-                }
-                if let Some(inp) = q("#send-vpa").and_then(|e| e.dyn_into::<HtmlInputElement>().ok()) {
-                    inp.set_value(&vpa);
-                }
-                if let Some(cat) = btn.get_attribute("data-quick-cat") {
-                    if let Some(hidden) = q("#send-cat").and_then(|e| e.dyn_into::<HtmlInputElement>().ok()) {
-                        hidden.set_value(&cat);
-                    }
-                    if let Some(pill) = q(&format!(r#"[data-pill-target="send-cat"][data-pill-val="{cat}"]"#)) {
-                        if let Some(strip) = pill.parent_element() {
-                            if let Ok(list) = strip.query_selector_all(".pill-chip") {
-                                for i in 0..list.length() {
-                                    if let Some(node) = list.item(i).and_then(|n| n.dyn_into::<Element>().ok()) {
-                                        let _ = node.class_list().remove_1("is-active");
-                                    }
-                                }
-                            }
-                        }
-                        let _ = pill.class_list().add_1("is-active");
-                    }
-                }
                 return;
             }
 
@@ -1105,32 +976,9 @@ pub fn wire_modals() {
                 return;
             }
 
-            if let Some(raw_alert) = btn.get_attribute("data-simulate-live-alert") {
-                haptic_impact("medium");
-                let outcome =
-                    store::mutate_state(|s| s.ingest_or_patch_alert(&raw_alert, TxnSource::UpiAlert));
-                sync_all_views();
-                refresh_activity_filter();
-                if outcome.patched_existing > 0 {
-                    close_sheet();
-                }
-                toast(&outcome.message);
-                return;
-            }
-
             if let Some(tab) = btn.get_attribute("data-ingest-tab") {
                 haptic_selection();
                 open_ingest_sheet(&tab);
-                return;
-            }
-
-            if let Some(sample) = btn.get_attribute("data-sample-alert") {
-                haptic_selection();
-                if let Some(ta) =
-                    q("#alert-paste-input").and_then(|e| e.dyn_into::<HtmlTextAreaElement>().ok())
-                {
-                    ta.set_value(&sample);
-                }
                 return;
             }
 
@@ -1193,19 +1041,6 @@ pub fn wire_modals() {
 
             if let Some(act) = btn.get_attribute("data-sheet-action") {
                 match act.as_str() {
-                    "sample-csv" => {
-                        haptic_impact("light");
-                        let sample_csv = "date,description,vpa,amount,type\n\
-                            2026-12-04,Swiggy Instamart,swiggy@axisbank,420.00,DEBIT\n\
-                            2026-12-04,Zerodha Mutual Fund SIP,iccl.zerodha@hdfcbank,\"5,000.00\",DEBIT\n\
-                            2026-12-04,Your OTP is 771122,,0,DEBIT\n\
-                            2026-12-04,,paytmqr992@paytm,185.00,DEBIT";
-                        let outcome = store::mutate_state(|s| s.ingest_csv_text(sample_csv));
-                        sync_all_views();
-                        refresh_activity_filter();
-                        close_sheet();
-                        toast(&outcome.message);
-                    }
                     "cancel-send" => {
                         haptic_impact("light");
                         close_sheet();
@@ -1214,8 +1049,9 @@ pub fn wire_modals() {
                         haptic_impact("medium");
                         let draft_opt = PENDING_SEND_DRAFT.with(|c| c.borrow_mut().take());
                         if let Some(d) = draft_opt {
+                            let parsed_raw = d.raw_qr.as_deref().and_then(parse_upi_qr);
                             let uri = resolve_upi_launch_uri(
-                                None,
+                                parsed_raw.as_ref(),
                                 &d.payee_vpa,
                                 &d.payee_name,
                                 d.amount_paise,
@@ -1232,12 +1068,21 @@ pub fn wire_modals() {
                                 uri,
                             );
                         } else {
-                            close_sheet();
+                            toast("Transfer details missing — please retry.");
+                            open_send_money_sheet();
                         }
+                    }
+                    "open-app-info" => {
+                        haptic_impact("light");
+                        store::invoke_open_app_info_settings();
                     }
                     "open-notif-settings" => {
                         haptic_impact("light");
                         store::invoke_open_notification_settings();
+                    }
+                    "request-battery-opt" => {
+                        haptic_impact("light");
+                        store::invoke_request_battery_optimization();
                     }
                     "open-scan-from-autotrack" => {
                         haptic_impact("light");
@@ -1248,6 +1093,7 @@ pub fn wire_modals() {
                         store::drain_and_ingest_native_alerts(|added, patched| {
                             sync_all_views();
                             refresh_activity_filter();
+                            open_autotrack_sheet();
                             toast(&format!("Synced alerts: {added} new, {patched} matched."));
                         });
                     }
@@ -1348,7 +1194,8 @@ pub fn wire_modals() {
                     } else {
                         name_from_qr.unwrap_or_else(|| vpa.clone())
                     };
-                    let Some(amt_paise) = parse_indian_amount_to_paise(&val_input("#send-amount")) else {
+                    let Some(amt_paise) = parse_indian_amount_to_paise(&val_input("#send-amount"))
+                    else {
                         toast("Enter a valid rupee amount.");
                         return;
                     };
@@ -1398,20 +1245,6 @@ pub fn wire_modals() {
                     refresh_activity_filter();
                     close_sheet();
                     toast(&format!("Saved {} ({}).", title.trim(), format_inr(amt_paise)));
-                }
-                "alert-paste-form" => {
-                    haptic_impact("light");
-                    let raw = val_input("#alert-paste-input");
-                    if raw.trim().is_empty() {
-                        toast("Paste an SMS or UPI alert first.");
-                        return;
-                    }
-                    let outcome =
-                        store::mutate_state(|s| s.ingest_or_patch_alert(&raw, TxnSource::UpiAlert));
-                    sync_all_views();
-                    refresh_activity_filter();
-                    close_sheet();
-                    toast(&outcome.message);
                 }
                 _ => {}
             }

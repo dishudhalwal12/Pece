@@ -3,7 +3,11 @@ const COMMANDS: &[&str] = &[
     "launch_upi_intent",
     "is_notification_access_enabled",
     "open_notification_access_settings",
-    "drain_pending_native_alerts",
+    "open_app_info_settings",
+    "is_battery_optimization_ignored",
+    "request_battery_optimization",
+    "peek_pending_native_alerts",
+    "ack_pending_native_alerts",
     "native_platform_info",
 ];
 

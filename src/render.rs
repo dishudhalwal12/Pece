@@ -415,7 +415,19 @@ pub fn render_ai_cards(cards: &[pece_core::types::InsightCard]) {
         };
         let badge = escape_html(&c.badge);
         let headline = escape_html(&c.headline);
-        let metric = escape_html(&c.metric);
+        let hero_html = if let Some(base) = c.metric.strip_suffix("/mo") {
+            format!(
+                r#"<span class="suggest-number">{}</span><span class="suggest-unit">/mo</span>"#,
+                escape_html(base)
+            )
+        } else if let Some(base) = c.metric.strip_suffix("/yr") {
+            format!(
+                r#"<span class="suggest-number">{}</span><span class="suggest-unit">/yr</span>"#,
+                escape_html(base)
+            )
+        } else {
+            format!(r#"<span class="suggest-number">{}</span>"#, escape_html(&c.metric))
+        };
         let sub = escape_html(&c.subtitle);
         let txn_attr = c
             .related_txn_id
@@ -433,7 +445,7 @@ pub fn render_ai_cards(cards: &[pece_core::types::InsightCard]) {
             r##"<span class="brand-badge brand-badge--spotify" aria-hidden="true"><svg viewBox="0 0 24 24"><g transform="rotate(-8 12 12)" fill="none" stroke="#000000" stroke-linecap="round"><path d="M5.6 8.9c4.1-1.2 8.9-.75 12.6 1.3" stroke-width="2.15"/><path d="M6.7 12.45c3.4-.95 7.3-.58 10.35 1.1" stroke-width="1.9"/><path d="M7.75 15.85c2.7-.68 5.65-.38 8.05.92" stroke-width="1.65"/></g></svg></span>"##
         };
         html.push_str(&format!(
-            r#"<article class="suggest-card{extra_cls}" data-insight-txn="{txn_attr}"><p class="suggest-label">{badge}</p><p class="suggest-hero"><span class="suggest-number">{metric}</span></p><p class="suggest-subcopy">{headline} · {sub}</p><footer class="suggest-footer">{brand}<button class="mini-toggle is-on pressable" type="button" role="switch" aria-checked="true"><span class="mini-toggle__knob"></span></button></footer></article>"#
+            r#"<article class="suggest-card{extra_cls}" data-insight-txn="{txn_attr}"><p class="suggest-label">{badge}</p><p class="suggest-hero">{hero_html}</p><p class="suggest-subcopy">{headline} · {sub}</p><footer class="suggest-footer">{brand}<button class="mini-toggle is-on pressable" type="button" role="switch" aria-checked="true"><span class="mini-toggle__knob"></span></button></footer></article>"#
         ));
     }
     host.set_inner_html(&html);

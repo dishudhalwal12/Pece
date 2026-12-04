@@ -54,7 +54,11 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             commands::launch_upi_intent,
             commands::is_notification_access_enabled,
             commands::open_notification_access_settings,
-            commands::drain_pending_native_alerts,
+            commands::open_app_info_settings,
+            commands::is_battery_optimization_ignored,
+            commands::request_battery_optimization,
+            commands::peek_pending_native_alerts,
+            commands::ack_pending_native_alerts,
             commands::native_platform_info,
         ])
         .setup(|app, api| {

@@ -5,6 +5,10 @@ permissions = [
   "allow-launch-upi-intent",
   "allow-is-notification-access-enabled",
   "allow-open-notification-access-settings",
-  "allow-drain-pending-native-alerts",
+  "allow-open-app-info-settings",
+  "allow-is-battery-optimization-ignored",
+  "allow-request-battery-optimization",
+  "allow-peek-pending-native-alerts",
+  "allow-ack-pending-native-alerts",
   "allow-native-platform-info",
 ]

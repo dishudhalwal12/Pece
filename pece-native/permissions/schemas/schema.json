@@ -295,6 +295,18 @@
       "type": "string",
       "oneOf": [
         {
+          "description": "Enables the ack_pending_native_alerts command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-ack-pending-native-alerts",
+          "markdownDescription": "Enables the ack_pending_native_alerts command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the ack_pending_native_alerts command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-ack-pending-native-alerts",
+          "markdownDescription": "Denies the ack_pending_native_alerts command without any pre-configured scope."
+        },
+        {
           "description": "Enables the drain_pending_native_alerts command without any pre-configured scope.",
           "type": "string",
           "const": "allow-drain-pending-native-alerts",
@@ -305,6 +317,18 @@
           "type": "string",
           "const": "deny-drain-pending-native-alerts",
           "markdownDescription": "Denies the drain_pending_native_alerts command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the is_battery_optimization_ignored command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-is-battery-optimization-ignored",
+          "markdownDescription": "Enables the is_battery_optimization_ignored command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the is_battery_optimization_ignored command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-is-battery-optimization-ignored",
+          "markdownDescription": "Denies the is_battery_optimization_ignored command without any pre-configured scope."
         },
         {
           "description": "Enables the is_notification_access_enabled command without any pre-configured scope.",
@@ -343,6 +367,18 @@
           "markdownDescription": "Denies the native_platform_info command without any pre-configured scope."
         },
         {
+          "description": "Enables the open_app_info_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-open-app-info-settings",
+          "markdownDescription": "Enables the open_app_info_settings command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the open_app_info_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-open-app-info-settings",
+          "markdownDescription": "Denies the open_app_info_settings command without any pre-configured scope."
+        },
+        {
           "description": "Enables the open_notification_access_settings command without any pre-configured scope.",
           "type": "string",
           "const": "allow-open-notification-access-settings",
@@ -353,6 +389,30 @@
           "type": "string",
           "const": "deny-open-notification-access-settings",
           "markdownDescription": "Denies the open_notification_access_settings command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the peek_pending_native_alerts command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-peek-pending-native-alerts",
+          "markdownDescription": "Enables the peek_pending_native_alerts command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the peek_pending_native_alerts command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-peek-pending-native-alerts",
+          "markdownDescription": "Denies the peek_pending_native_alerts command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the request_battery_optimization command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-request-battery-optimization",
+          "markdownDescription": "Enables the request_battery_optimization command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the request_battery_optimization command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-request-battery-optimization",
+          "markdownDescription": "Denies the request_battery_optimization command without any pre-configured scope."
         },
         {
           "description": "Enables the scan_upi_qr command without any pre-configured scope.",
@@ -367,10 +427,10 @@
           "markdownDescription": "Denies the scan_upi_qr command without any pre-configured scope."
         },
         {
-          "description": "Default permissions for the Pece native mobile bridge.\n#### This default permission set includes:\n\n- `allow-scan-upi-qr`\n- `allow-launch-upi-intent`\n- `allow-is-notification-access-enabled`\n- `allow-open-notification-access-settings`\n- `allow-drain-pending-native-alerts`\n- `allow-native-platform-info`",
+          "description": "Default permissions for the Pece native mobile bridge.\n#### This default permission set includes:\n\n- `allow-scan-upi-qr`\n- `allow-launch-upi-intent`\n- `allow-is-notification-access-enabled`\n- `allow-open-notification-access-settings`\n- `allow-open-app-info-settings`\n- `allow-is-battery-optimization-ignored`\n- `allow-request-battery-optimization`\n- `allow-peek-pending-native-alerts`\n- `allow-ack-pending-native-alerts`\n- `allow-native-platform-info`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Default permissions for the Pece native mobile bridge.\n#### This default permission set includes:\n\n- `allow-scan-upi-qr`\n- `allow-launch-upi-intent`\n- `allow-is-notification-access-enabled`\n- `allow-open-notification-access-settings`\n- `allow-drain-pending-native-alerts`\n- `allow-native-platform-info`"
+          "markdownDescription": "Default permissions for the Pece native mobile bridge.\n#### This default permission set includes:\n\n- `allow-scan-upi-qr`\n- `allow-launch-upi-intent`\n- `allow-is-notification-access-enabled`\n- `allow-open-notification-access-settings`\n- `allow-open-app-info-settings`\n- `allow-is-battery-optimization-ignored`\n- `allow-request-battery-optimization`\n- `allow-peek-pending-native-alerts`\n- `allow-ack-pending-native-alerts`\n- `allow-native-platform-info`"
         }
       ]
     }

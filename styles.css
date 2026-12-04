@@ -1347,19 +1347,23 @@ body.is-splash-entering .dock {
 .suggest-hero {
   display: flex;
   align-items: baseline;
+  flex-wrap: wrap;
   gap: 4px;
+  min-width: 0;
+  max-width: 100%;
   margin-top: 14px;
   margin-bottom: auto;
-  white-space: nowrap;
 }
 
 .suggest-number {
   color: #ffffff;
-  font-size: 27px;
+  font-size: clamp(17px, 4.9vw, 23px);
   font-weight: 400;
-  line-height: 1;
-  letter-spacing: -0.042em;
+  line-height: 1.05;
+  letter-spacing: -0.04em;
   font-variant-numeric: tabular-nums;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .suggest-unit {
@@ -3193,7 +3197,7 @@ html.freeze .screen:not(.is-active) {
 
 .sheet-tabs {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(2, 1fr);
   gap: 4px;
   padding: 4px;
   border-radius: 16px;
@@ -3411,107 +3415,25 @@ html.freeze .screen:not(.is-active) {
   font-weight: 500;
 }
 
-.sheet-sample-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 7px;
-}
-
-.sheet-sample-chip {
-  padding: 6px 12px;
+.sheet-btn-compact {
+  width: 100%;
+  height: 44px;
   border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.14);
   background: #141418;
-  color: rgba(255, 255, 255, 0.84);
-  font-size: 11.5px;
+  color: rgba(255, 255, 255, 0.92);
+  font-size: 13.5px;
   font-weight: 500;
 }
 
-/* QR Viewfinder & Presets */
-.qr-viewfinder {
-  position: relative;
-  height: 116px;
-  border-radius: 22px;
-  background: radial-gradient(circle at 50% 42%, rgba(217, 22, 40, 0.14), rgba(10, 10, 13, 0.98) 72%);
-  border: 1px solid rgba(255, 255, 255, 0.09);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  overflow: hidden;
-}
-
-.qr-reticle {
-  position: relative;
-  width: 66px;
-  height: 66px;
-  display: grid;
-  place-items: center;
-}
-
-.qr-reticle::before,
-.qr-reticle::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border-radius: 14px;
-  border: 2px solid rgba(255, 255, 255, 0.72);
-  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
-  mask: conic-gradient(from 0deg at 50% 50%, #000 0 18deg, transparent 18deg 72deg, #000 72deg 108deg, transparent 108deg 162deg, #000 162deg 198deg, transparent 198deg 252deg, #000 252deg 288deg, transparent 288deg 342deg, #000 342deg 360deg);
-}
-
-.qr-scan-beam {
-  width: 48px;
-  height: 2px;
-  border-radius: 999px;
-  background: linear-gradient(90deg, transparent, #d91628 30%, #ffffff 50%, #d91628 70%, transparent);
-  box-shadow: 0 0 12px rgba(217, 22, 40, 0.85);
-}
-
-.qr-viewfinder-caption {
-  font-size: 11.5px;
-  color: rgba(255, 255, 255, 0.62);
-}
-
-.qr-preset-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.qr-preset-card {
-  width: 100%;
-  padding: 12px 14px;
+.sheet-info-note {
+  padding: 13px 14px;
   border-radius: 18px;
   border: 1px solid rgba(255, 255, 255, 0.09);
   background: #101014;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  text-align: left;
-  color: #ffffff;
-}
-
-.qr-preset-title {
-  font-size: 14px;
-  font-weight: 600;
-  color: #ffffff;
-}
-
-.qr-preset-sub {
-  margin-top: 2px;
-  font-size: 11.5px;
-  color: rgba(255, 255, 255, 0.5);
-}
-
-.qr-preset-amt {
-  font-size: 13.5px;
-  font-weight: 600;
-  color: #ffffff;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
+  color: rgba(255, 255, 255, 0.68);
+  font-size: 12.5px;
+  line-height: 1.45;
 }
 
 .merchant-hero-card {

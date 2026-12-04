@@ -5,8 +5,8 @@ use tauri::{
 };
 
 use crate::models::{
-    DrainAlertsResponse, LaunchUpiRequest, LaunchUpiResponse, NativePlatformInfo,
-    NotificationAccessResponse, OpenSettingsResponse, ScanQrResponse,
+    AckAlertsRequest, AckAlertsResponse, BoolFlagResponse, LaunchUpiRequest, LaunchUpiResponse,
+    NativePlatformInfo, OpenSettingsResponse, PeekAlertsResponse, ScanQrResponse,
 };
 
 const PLUGIN_IDENTIFIER: &str = "com.pece.nativebridge";
@@ -32,7 +32,7 @@ impl<R: Runtime> PeceNative<R> {
             .map_err(Into::into)
     }
 
-    pub fn is_notification_access_enabled(&self) -> crate::Result<NotificationAccessResponse> {
+    pub fn is_notification_access_enabled(&self) -> crate::Result<BoolFlagResponse> {
         self.0
             .run_mobile_plugin("isNotificationAccessEnabled", ())
             .map_err(Into::into)
@@ -44,9 +44,36 @@ impl<R: Runtime> PeceNative<R> {
             .map_err(Into::into)
     }
 
-    pub fn drain_pending_native_alerts(&self) -> crate::Result<DrainAlertsResponse> {
+    pub fn open_app_info_settings(&self) -> crate::Result<OpenSettingsResponse> {
         self.0
-            .run_mobile_plugin("drainPendingNativeAlerts", ())
+            .run_mobile_plugin("openAppInfoSettings", ())
+            .map_err(Into::into)
+    }
+
+    pub fn is_battery_optimization_ignored(&self) -> crate::Result<BoolFlagResponse> {
+        self.0
+            .run_mobile_plugin("isBatteryOptimizationIgnored", ())
+            .map_err(Into::into)
+    }
+
+    pub fn request_battery_optimization(&self) -> crate::Result<OpenSettingsResponse> {
+        self.0
+            .run_mobile_plugin("requestBatteryOptimization", ())
+            .map_err(Into::into)
+    }
+
+    pub fn peek_pending_native_alerts(&self) -> crate::Result<PeekAlertsResponse> {
+        self.0
+            .run_mobile_plugin("peekPendingNativeAlerts", ())
+            .map_err(Into::into)
+    }
+
+    pub fn ack_pending_native_alerts(
+        &self,
+        req: AckAlertsRequest,
+    ) -> crate::Result<AckAlertsResponse> {
+        self.0
+            .run_mobile_plugin("ackPendingNativeAlerts", req)
             .map_err(Into::into)
     }
 

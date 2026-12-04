@@ -108,6 +108,26 @@ pub fn persist_state() {
     }
 }
 
+pub async fn persist_state_confirmed() -> bool {
+    let state_clone = with_state(|s| s.clone());
+    if let Ok(json) = serde_json::to_string(&state_clone) {
+        save_to_local_storage(&json);
+    }
+
+    if !has_tauri_internals() {
+        return true;
+    }
+
+    let payload = serde_json::json!({ "state": state_clone });
+    let Ok(js_str) = serde_json::to_string(&payload) else {
+        return false;
+    };
+    let Ok(js_val) = js_sys::JSON::parse(&js_str) else {
+        return false;
+    };
+    invoke_tauri_async("save_copilot_state", js_val).await.is_ok()
+}
+
 pub fn hydrate_state_async(on_hydrated: fn()) {
     if has_tauri_internals() {
         spawn_local(async move {
@@ -233,6 +253,8 @@ pub struct NativeLaunchUpiResponse {
     pub launched: bool,
     #[serde(default)]
     pub mode: String,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -247,11 +269,19 @@ pub struct NativePlatformInfo {
     pub has_notification_listener: bool,
     #[serde(default)]
     pub notification_access_enabled: bool,
+    #[serde(default)]
+    pub battery_optimization_ignored: bool,
+    #[serde(default)]
+    pub service_connected: bool,
+    #[serde(default)]
+    pub pending_alert_count: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct NativeAlertPayload {
+    #[serde(default)]
+    alert_id: String,
     raw_text: String,
     #[serde(default)]
     source_app: String,
@@ -261,7 +291,7 @@ struct NativeAlertPayload {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct DrainAlertsResponse {
+struct PeekAlertsResponse {
     #[serde(default)]
     alerts: Vec<NativeAlertPayload>,
 }
@@ -298,31 +328,35 @@ pub fn invoke_native_scan_qr(
 
 pub fn invoke_native_launch_upi(
     uri: String,
-    on_done: impl FnOnce(bool, String) + 'static,
+    on_done: impl FnOnce(bool, String, Option<String>) + 'static,
 ) {
     if !has_tauri_internals() {
-        on_done(false, "web_preview".into());
+        on_done(false, "web_preview".into(), None);
         return;
     }
     spawn_local(async move {
         let payload = serde_json::json!({ "uri": uri });
         let Ok(js_str) = serde_json::to_string(&payload) else {
-            on_done(false, "serialize_error".into());
+            on_done(false, "serialize_error".into(), None);
             return;
         };
         let Ok(js_val) = js_sys::JSON::parse(&js_str) else {
-            on_done(false, "json_error".into());
+            on_done(false, "json_error".into(), None);
             return;
         };
         match invoke_tauri_async("plugin:pece-native|launch_upi_intent", js_val).await {
             Ok(val) => {
                 if let Some(parsed) = parse_js_value::<NativeLaunchUpiResponse>(val) {
-                    on_done(parsed.launched, parsed.mode);
+                    on_done(parsed.launched, parsed.mode, parsed.error);
                 } else {
-                    on_done(false, "parse_error".into());
+                    on_done(false, "parse_error".into(), None);
                 }
             }
-            Err(_) => on_done(false, "unavailable".into()),
+            Err(err) => on_done(
+                false,
+                "error".into(),
+                err.as_string(),
+            ),
         }
     });
 }
@@ -334,6 +368,9 @@ pub fn invoke_native_platform_info(on_done: impl FnOnce(NativePlatformInfo) + 's
             has_qr_scanner: false,
             has_notification_listener: false,
             notification_access_enabled: false,
+            battery_optimization_ignored: false,
+            service_connected: false,
+            pending_alert_count: 0,
         });
         return;
     }
@@ -362,6 +399,26 @@ pub fn invoke_open_notification_settings() {
     });
 }
 
+pub fn invoke_open_app_info_settings() {
+    if !has_tauri_internals() {
+        return;
+    }
+    spawn_local(async move {
+        let empty = js_sys::Object::new();
+        let _ = invoke_tauri_async("plugin:pece-native|open_app_info_settings", empty.into()).await;
+    });
+}
+
+pub fn invoke_request_battery_optimization() {
+    if !has_tauri_internals() {
+        return;
+    }
+    spawn_local(async move {
+        let empty = js_sys::Object::new();
+        let _ = invoke_tauri_async("plugin:pece-native|request_battery_optimization", empty.into()).await;
+    });
+}
+
 pub fn drain_and_ingest_native_alerts(on_done: impl FnOnce(usize, usize) + 'static) {
     if !has_tauri_internals() {
         on_done(0, 0);
@@ -370,12 +427,12 @@ pub fn drain_and_ingest_native_alerts(on_done: impl FnOnce(usize, usize) + 'stat
     spawn_local(async move {
         let empty = js_sys::Object::new();
         let Ok(val) =
-            invoke_tauri_async("plugin:pece-native|drain_pending_native_alerts", empty.into()).await
+            invoke_tauri_async("plugin:pece-native|peek_pending_native_alerts", empty.into()).await
         else {
             on_done(0, 0);
             return;
         };
-        let Some(resp) = parse_js_value::<DrainAlertsResponse>(val) else {
+        let Some(resp) = parse_js_value::<PeekAlertsResponse>(val) else {
             on_done(0, 0);
             return;
         };
@@ -385,7 +442,9 @@ pub fn drain_and_ingest_native_alerts(on_done: impl FnOnce(usize, usize) + 'stat
         }
         let mut added = 0usize;
         let mut patched = 0usize;
-        mutate_state(|state| {
+        let mut ack_ids: Vec<String> = Vec::with_capacity(resp.alerts.len());
+        COPILOT_STATE.with(|cell| {
+            let mut state = cell.borrow_mut();
             for a in &resp.alerts {
                 let payload = serde_json::json!({
                     "rawText": a.raw_text,
@@ -397,8 +456,21 @@ pub fn drain_and_ingest_native_alerts(on_done: impl FnOnce(usize, usize) + 'stat
                     added += outcome.accepted;
                     patched += outcome.patched_existing;
                 }
+                if !a.alert_id.is_empty() {
+                    ack_ids.push(a.alert_id.clone());
+                }
             }
         });
+
+        // Clear SharedPreferences ONLY after Rust confirms SQLite persistence.
+        let persisted = persist_state_confirmed().await;
+        if persisted && !ack_ids.is_empty() {
+            if let Ok(js_str) = serde_json::to_string(&serde_json::json!({ "alertIds": ack_ids })) {
+                if let Ok(js_val) = js_sys::JSON::parse(&js_str) {
+                    let _ = invoke_tauri_async("plugin:pece-native|ack_pending_native_alerts", js_val).await;
+                }
+            }
+        }
         on_done(added, patched);
     });
 }

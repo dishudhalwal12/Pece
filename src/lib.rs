@@ -1880,7 +1880,20 @@ fn handle_app_resume_sync(prompt_pending: bool) {
             render::sync_all_views();
             refresh_activity_filter();
             if patched > 0 {
-                toast("Verified payment auto-matched from alert.");
+                let verified_msg = store::with_state(|s| {
+                    s.payment_attempts
+                        .iter()
+                        .find(|a| a.status == pece_core::types::PaymentAttemptStatus::Patched)
+                        .map(|a| {
+                            format!(
+                                "Verified {} to {}",
+                                pece_core::types::format_inr(a.amount_paise),
+                                a.payee_name
+                            )
+                        })
+                        .unwrap_or_else(|| "Verified payment from alert".into())
+                });
+                toast(&verified_msg);
             } else if added > 0 {
                 toast(&format!("Synced {added} new UPI alert(s)."));
             }

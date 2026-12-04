@@ -2,8 +2,8 @@ use serde::de::DeserializeOwned;
 use tauri::{plugin::PluginApi, AppHandle, Runtime};
 
 use crate::models::{
-    DrainAlertsResponse, LaunchUpiRequest, LaunchUpiResponse, NativePlatformInfo,
-    NotificationAccessResponse, OpenSettingsResponse, ScanQrResponse,
+    AckAlertsRequest, AckAlertsResponse, BoolFlagResponse, LaunchUpiRequest, LaunchUpiResponse,
+    NativePlatformInfo, OpenSettingsResponse, PeekAlertsResponse, ScanQrResponse,
 };
 
 pub fn init<R: Runtime, C: DeserializeOwned>(
@@ -21,9 +21,9 @@ impl<R: Runtime> PeceNative<R> {
             raw_value: None,
             cancelled: false,
             unavailable_reason: Some(if cfg!(target_os = "ios") {
-                "ios_viewfinder_fallback".into()
+                "ios_paste_fallback".into()
             } else {
-                "desktop_viewfinder_fallback".into()
+                "desktop_paste_fallback".into()
             }),
         })
     }
@@ -32,23 +32,43 @@ impl<R: Runtime> PeceNative<R> {
         Ok(LaunchUpiResponse {
             launched: false,
             mode: if cfg!(target_os = "ios") {
-                "ios_sim_fallback".into()
+                "ios_fallback".into()
             } else {
                 "desktop_fallback".into()
             },
+            error: Some("UPI app launch requires an Android or iOS UPI handler.".into()),
         })
     }
 
-    pub fn is_notification_access_enabled(&self) -> crate::Result<NotificationAccessResponse> {
-        Ok(NotificationAccessResponse { enabled: false })
+    pub fn is_notification_access_enabled(&self) -> crate::Result<BoolFlagResponse> {
+        Ok(BoolFlagResponse { enabled: false })
     }
 
     pub fn open_notification_access_settings(&self) -> crate::Result<OpenSettingsResponse> {
         Ok(OpenSettingsResponse { opened: false })
     }
 
-    pub fn drain_pending_native_alerts(&self) -> crate::Result<DrainAlertsResponse> {
-        Ok(DrainAlertsResponse { alerts: Vec::new() })
+    pub fn open_app_info_settings(&self) -> crate::Result<OpenSettingsResponse> {
+        Ok(OpenSettingsResponse { opened: false })
+    }
+
+    pub fn is_battery_optimization_ignored(&self) -> crate::Result<BoolFlagResponse> {
+        Ok(BoolFlagResponse { enabled: false })
+    }
+
+    pub fn request_battery_optimization(&self) -> crate::Result<OpenSettingsResponse> {
+        Ok(OpenSettingsResponse { opened: false })
+    }
+
+    pub fn peek_pending_native_alerts(&self) -> crate::Result<PeekAlertsResponse> {
+        Ok(PeekAlertsResponse { alerts: Vec::new() })
+    }
+
+    pub fn ack_pending_native_alerts(
+        &self,
+        _req: AckAlertsRequest,
+    ) -> crate::Result<AckAlertsResponse> {
+        Ok(AckAlertsResponse { remaining: 0 })
     }
 
     pub fn native_platform_info(&self) -> crate::Result<NativePlatformInfo> {
@@ -61,6 +81,9 @@ impl<R: Runtime> PeceNative<R> {
             has_qr_scanner: false,
             has_notification_listener: false,
             notification_access_enabled: false,
+            battery_optimization_ignored: false,
+            service_connected: false,
+            pending_alert_count: 0,
         })
     }
 }

@@ -8,7 +8,11 @@ Default permissions for the Pece native mobile bridge.
 - `allow-launch-upi-intent`
 - `allow-is-notification-access-enabled`
 - `allow-open-notification-access-settings`
-- `allow-drain-pending-native-alerts`
+- `allow-open-app-info-settings`
+- `allow-is-battery-optimization-ignored`
+- `allow-request-battery-optimization`
+- `allow-peek-pending-native-alerts`
+- `allow-ack-pending-native-alerts`
 - `allow-native-platform-info`
 
 ## Permission Table
@@ -19,6 +23,32 @@ Default permissions for the Pece native mobile bridge.
 <th>Description</th>
 </tr>
 
+
+<tr>
+<td>
+
+`pece-native:allow-ack-pending-native-alerts`
+
+</td>
+<td>
+
+Enables the ack_pending_native_alerts command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`pece-native:deny-ack-pending-native-alerts`
+
+</td>
+<td>
+
+Denies the ack_pending_native_alerts command without any pre-configured scope.
+
+</td>
+</tr>
 
 <tr>
 <td>
@@ -42,6 +72,32 @@ Enables the drain_pending_native_alerts command without any pre-configured scope
 <td>
 
 Denies the drain_pending_native_alerts command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`pece-native:allow-is-battery-optimization-ignored`
+
+</td>
+<td>
+
+Enables the is_battery_optimization_ignored command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`pece-native:deny-is-battery-optimization-ignored`
+
+</td>
+<td>
+
+Denies the is_battery_optimization_ignored command without any pre-configured scope.
 
 </td>
 </tr>
@@ -127,6 +183,32 @@ Denies the native_platform_info command without any pre-configured scope.
 <tr>
 <td>
 
+`pece-native:allow-open-app-info-settings`
+
+</td>
+<td>
+
+Enables the open_app_info_settings command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`pece-native:deny-open-app-info-settings`
+
+</td>
+<td>
+
+Denies the open_app_info_settings command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `pece-native:allow-open-notification-access-settings`
 
 </td>
@@ -146,6 +228,58 @@ Enables the open_notification_access_settings command without any pre-configured
 <td>
 
 Denies the open_notification_access_settings command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`pece-native:allow-peek-pending-native-alerts`
+
+</td>
+<td>
+
+Enables the peek_pending_native_alerts command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`pece-native:deny-peek-pending-native-alerts`
+
+</td>
+<td>
+
+Denies the peek_pending_native_alerts command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`pece-native:allow-request-battery-optimization`
+
+</td>
+<td>
+
+Enables the request_battery_optimization command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`pece-native:deny-request-battery-optimization`
+
+</td>
+<td>
+
+Denies the request_battery_optimization command without any pre-configured scope.
 
 </td>
 </tr>

@@ -22,11 +22,13 @@ pub struct LaunchUpiResponse {
     pub launched: bool,
     #[serde(default)]
     pub mode: String,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct NotificationAccessResponse {
+pub struct BoolFlagResponse {
     pub enabled: bool,
 }
 
@@ -39,6 +41,8 @@ pub struct OpenSettingsResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeAlertPayload {
+    #[serde(default)]
+    pub alert_id: String,
     pub raw_text: String,
     #[serde(default)]
     pub source_app: String,
@@ -50,9 +54,21 @@ pub struct NativeAlertPayload {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DrainAlertsResponse {
+pub struct PeekAlertsResponse {
     #[serde(default)]
     pub alerts: Vec<NativeAlertPayload>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AckAlertsRequest {
+    pub alert_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AckAlertsResponse {
+    pub remaining: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,4 +78,10 @@ pub struct NativePlatformInfo {
     pub has_qr_scanner: bool,
     pub has_notification_listener: bool,
     pub notification_access_enabled: bool,
+    #[serde(default)]
+    pub battery_optimization_ignored: bool,
+    #[serde(default)]
+    pub service_connected: bool,
+    #[serde(default)]
+    pub pending_alert_count: usize,
 }
