@@ -414,6 +414,7 @@ pub fn open_payment_return_sheet(att: &PaymentAttempt) {
           <button class="sheet-btn-ghost pressable" type="button" data-cancel-attempt="{id_esc}">Not Paid</button>
           <button class="sheet-btn-primary pressable" type="button" data-confirm-attempt="{id_esc}">Log Payment</button>
         </div>
+        <button class="sheet-btn-compact pressable" type="button" data-copy-vpa="{vpa_esc}">Copy UPI ID ({vpa_esc})</button>
         "#,
         escape_html(amt_str.trim_start_matches('₹'))
     );
@@ -844,10 +845,14 @@ fn start_upi_payment_flow(
         });
         let _ = store::persist_state_confirmed().await;
         let att_for_ui = attempt.clone();
-        store::invoke_native_launch_upi(launch_uri, move |launched, mode, err| {
+        store::invoke_native_launch_upi(launch_uri, move |launched, mode, copied_vpa, err| {
             if launched {
                 close_sheet();
-                toast("Opening UPI app — Pece will confirm when you return.");
+                if copied_vpa.is_some() {
+                    toast("UPI ID copied · Paste in PhonePe if blocked");
+                } else {
+                    toast("Opening UPI app — Pece will confirm when you return.");
+                }
             } else {
                 if mode == "no_upi_app" {
                     toast("No UPI app installed — confirm manually below if paid elsewhere.");
@@ -976,6 +981,13 @@ pub fn wire_modals() {
                 return;
             }
 
+            if let Some(vpa) = btn.get_attribute("data-copy-vpa") {
+                haptic_impact("light");
+                store::copy_text_to_clipboard(&vpa);
+                toast(&format!("Copied {vpa} to clipboard."));
+                return;
+            }
+
             if let Some(tab) = btn.get_attribute("data-ingest-tab") {
                 haptic_selection();
                 open_ingest_sheet(&tab);
@@ -992,11 +1004,11 @@ pub fn wire_modals() {
                 haptic_impact("medium");
                 let title = val_input(&format!("#inbox-name-{txn_id}"));
                 let cat_str = val_input(&format!("#inbox-cat-{txn_id}"));
-                let final_title = if title.trim().is_empty() {
-                    "Local Merchant".into()
-                } else {
-                    title.trim().to_string()
-                };
+                let final_title = title.trim().to_string();
+                if final_title.is_empty() {
+                    toast("Enter the merchant or person name first.");
+                    return;
+                }
                 let cat = Category::from_lossy(&cat_str);
                 let updated = store::mutate_state(|s| {
                     s.resolve_inbox_item(&txn_id, &final_title, cat, TxnKind::Expense, false)

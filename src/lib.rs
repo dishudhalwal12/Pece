@@ -78,6 +78,8 @@ thread_local! {
     static ACTIVITY_SHEET: Rc<RefCell<SheetState>> = Rc::new(RefCell::new(SheetState::new("activity")));
     static PROFILE_SHEET: Rc<RefCell<SheetState>> = Rc::new(RefCell::new(SheetState::new("profile")));
     static AI_RUN_GENERATION: Cell<u32> = const { Cell::new(0) };
+    static PENDING_DRAG_FRAME: Cell<Option<(&'static str, f64)>> = const { Cell::new(None) };
+    static DRAG_RAF_ACTIVE: Cell<bool> = const { Cell::new(false) };
 }
 
 #[wasm_bindgen]
@@ -637,19 +639,17 @@ fn render_sheet_pose(name: &str, p: f64, overscroll: f64, full_h: f64, dragging:
     let Some(screen_el) = screen_element(name) else {
         return;
     };
-    let Some(collapse_el) = collapse_element(name) else {
-        return;
-    };
 
     let p = p.clamp(0.0, 1.0);
     let overscroll = overscroll.clamp(0.0, 72.0);
-    let expanded = p <= 0.01;
+    let sheet_y = (p - 1.0) * full_h + overscroll;
 
     set_class(&screen_el, "is-dragging", dragging);
     set_class(&screen_el, "is-overscrolling", !dragging && overscrolling);
-    set_class(&screen_el, "is-expanded", !dragging && expanded);
+    if p > 0.01 || dragging || overscroll > 0.0 {
+        set_class(&screen_el, "is-expanded", false);
+    }
 
-    let target_h = (p * full_h + overscroll).max(0.0);
     let hero_opacity = ((p - 0.15) / 0.85).clamp(0.0, 1.0);
     let hero_scale = if overscroll > 0.0 {
         1.0 + overscroll / 1400.0
@@ -666,7 +666,7 @@ fn render_sheet_pose(name: &str, p: f64, overscroll: f64, full_h: f64, dragging:
     let leak_y = -35.0 + overscroll * 0.55;
     let leak_sy = 1.0 + overscroll / 180.0;
 
-    set_style_prop(&collapse_el, "height", &format!("{target_h:.2}px"));
+    set_style_prop(&screen_el, "--sheet-y", &format!("{sheet_y:.2}px"));
     set_style_prop(&screen_el, "--hero-opacity", &format!("{hero_opacity:.3}"));
     set_style_prop(&screen_el, "--hero-dy", &format!("{hero_dy:.2}px"));
     set_style_prop(&screen_el, "--hero-scale", &format!("{hero_scale:.4}"));
@@ -724,9 +724,6 @@ fn snap_sheet(name: &'static str, expanded: bool, with_haptic: bool, from_oversc
     let Some(screen_el) = screen_element(name) else {
         return;
     };
-    let Some(collapse_el) = collapse_element(name) else {
-        return;
-    };
 
     let full_h = measure_hero_height(name);
     let state_rc = sheet_state_for(name);
@@ -746,28 +743,43 @@ fn snap_sheet(name: &'static str, expanded: bool, with_haptic: bool, from_oversc
         (cp, co, prev_expanded != expanded, st.gen)
     };
 
-    // Lock current visual state without transition, force reflow, then animate cleanly to target
-    render_sheet_pose(name, cur_p, cur_over, full_h, true, false);
-    let _ = collapse_el.get_bounding_client_rect();
+    // Restore collapse flex height before animating back down from .is-expanded
+    if screen_el.class_list().contains("is-expanded") {
+        set_class(&screen_el, "is-expanded", false);
+        render_sheet_pose(name, cur_p, cur_over, full_h, true, false);
+        let _ = screen_el.get_bounding_client_rect();
+    } else {
+        render_sheet_pose(name, cur_p, cur_over, full_h, true, false);
+        let _ = screen_el.get_bounding_client_rect();
+    }
 
     render_sheet_pose(name, target_p, 0.0, full_h, false, from_overscroll);
 
     if expanded {
-        // Keep height: 0px
+        let name_owned = name;
+        let screen_done = screen_el.clone();
+        schedule(340, move || {
+            let state_rc = sheet_state_for(name_owned);
+            let st = state_rc.borrow();
+            if st.gen == op_gen && st.p <= 0.01 && !st.dragging {
+                set_class(&screen_done, "is-expanded", true);
+                remove_style_prop(&screen_done, "--sheet-y");
+            }
+        });
     } else {
         if let Ok(Some(scroller)) = screen_el.query_selector(".tx-scroll") {
             scroller.set_scroll_top(0);
         }
         let name_owned = name;
         let screen_done = screen_el.clone();
-        let collapse_done = collapse_el.clone();
         let wait_ms = if from_overscroll { 430 } else { 340 };
         schedule(wait_ms, move || {
             let state_rc = sheet_state_for(name_owned);
             let st = state_rc.borrow();
             if st.gen == op_gen && st.p >= 0.99 && st.overscroll == 0.0 && !st.dragging {
                 set_class(&screen_done, "is-overscrolling", false);
-                remove_style_prop(&collapse_done, "height");
+                set_class(&screen_done, "is-expanded", false);
+                remove_style_prop(&screen_done, "--sheet-y");
                 remove_style_prop(&screen_done, "--hero-opacity");
                 remove_style_prop(&screen_done, "--hero-dy");
                 remove_style_prop(&screen_done, "--hero-scale");
@@ -820,16 +832,25 @@ fn wire_companion_toggle() {
 }
 
 fn begin_sheet_drag(name: &'static str, client_y: f64, source: DragSource) {
+    PENDING_DRAG_FRAME.with(|c| c.set(None));
     let state_rc = sheet_state_for(name);
+    if let Some(screen_el) = screen_element(name) {
+        if screen_el.class_list().contains("is-expanded") {
+            set_class(&screen_el, "is-expanded", false);
+        }
+    }
     let full_h = measure_hero_height(name);
     let cur_h = collapse_element(name)
         .map(|el| el.get_bounding_client_rect().height())
         .unwrap_or(full_h);
 
-    let (start_p, start_over) = if cur_h > full_h {
+    let prev_p = state_rc.borrow().p;
+    let (start_p, start_over) = if prev_p <= 0.01 && cur_h <= 2.0 {
+        (0.0, 0.0)
+    } else if cur_h > full_h {
         (1.0, (cur_h - full_h).min(72.0))
     } else {
-        ((cur_h / full_h.max(1.0)).clamp(0.0, 1.0), 0.0)
+        (prev_p.clamp(0.0, 1.0), state_rc.borrow().overscroll)
     };
 
     {
@@ -851,7 +872,7 @@ fn begin_sheet_drag(name: &'static str, client_y: f64, source: DragSource) {
     render_sheet_pose(name, start_p, start_over, full_h, true, false);
 }
 
-fn move_sheet_drag(name: &'static str, client_y: f64) {
+fn apply_drag_step(name: &'static str, client_y: f64) {
     let state_rc = sheet_state_for(name);
     let (p, over, full_h) = {
         let mut st = state_rc.borrow_mut();
@@ -886,7 +907,39 @@ fn move_sheet_drag(name: &'static str, client_y: f64) {
     render_sheet_pose(name, p, over, full_h, true, false);
 }
 
+fn move_sheet_drag(name: &'static str, client_y: f64) {
+    PENDING_DRAG_FRAME.with(|c| c.set(Some((name, client_y))));
+    let already_scheduled = DRAG_RAF_ACTIVE.with(|flag| {
+        if flag.get() {
+            true
+        } else {
+            flag.set(true);
+            false
+        }
+    });
+    if already_scheduled {
+        return;
+    }
+    if let Some(win) = window() {
+        let cb = Closure::once(move || {
+            DRAG_RAF_ACTIVE.with(|f| f.set(false));
+            if let Some((pending_name, pending_y)) = PENDING_DRAG_FRAME.with(|c| c.take()) {
+                apply_drag_step(pending_name, pending_y);
+            }
+        });
+        let _ = win.request_animation_frame(cb.as_ref().unchecked_ref());
+        cb.forget();
+    } else if let Some((pending_name, pending_y)) = PENDING_DRAG_FRAME.with(|c| c.take()) {
+        apply_drag_step(pending_name, pending_y);
+    }
+}
+
 fn end_sheet_drag(name: &'static str) {
+    if let Some((pending_name, pending_y)) = PENDING_DRAG_FRAME.with(|c| c.take()) {
+        if pending_name == name {
+            apply_drag_step(pending_name, pending_y);
+        }
+    }
     let state_rc = sheet_state_for(name);
     let (was_dragging, moved, source, cur_p, cur_over, vel_y) = {
         let st = state_rc.borrow();

@@ -2,6 +2,8 @@ package com.pece.nativebridge
 
 import android.app.Activity
 import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -148,6 +150,15 @@ class PeceNativePlugin(private val activity: Activity) : Plugin(activity) {
         }
 
         targetActivity.runOnUiThread {
+            val pa = parsedUri.getQueryParameter("pa")?.trim().orEmpty()
+            if (pa.isNotEmpty()) {
+                try {
+                    val clipboard =
+                        targetActivity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    clipboard.setPrimaryClip(ClipData.newPlainText("UPI ID", pa))
+                } catch (_: Exception) {
+                }
+            }
             try {
                 lastUpiLaunchMs = System.currentTimeMillis()
                 val chooser = Intent.createChooser(viewIntent, "Pay with UPI app")
@@ -155,12 +166,18 @@ class PeceNativePlugin(private val activity: Activity) : Plugin(activity) {
                 val res = JSObject()
                 res.put("launched", true)
                 res.put("mode", "android_intent")
+                if (pa.isNotEmpty()) {
+                    res.put("copiedVpa", pa)
+                }
                 invoke.resolve(res)
             } catch (e: ActivityNotFoundException) {
                 lastUpiLaunchMs = 0L
                 val res = JSObject()
                 res.put("launched", false)
                 res.put("mode", "no_upi_app")
+                if (pa.isNotEmpty()) {
+                    res.put("copiedVpa", pa)
+                }
                 res.put("error", e.localizedMessage ?: "No UPI app installed")
                 invoke.resolve(res)
             } catch (e: Exception) {

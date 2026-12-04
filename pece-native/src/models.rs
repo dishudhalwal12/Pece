@@ -23,6 +23,8 @@ pub struct LaunchUpiResponse {
     #[serde(default)]
     pub mode: String,
     #[serde(default)]
+    pub copied_vpa: Option<String>,
+    #[serde(default)]
     pub error: Option<String>,
 }
 
@@ -43,6 +45,10 @@ pub struct OpenSettingsResponse {
 pub struct NativeAlertPayload {
     #[serde(default)]
     pub alert_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
     pub raw_text: String,
     #[serde(default)]
     pub source_app: String,

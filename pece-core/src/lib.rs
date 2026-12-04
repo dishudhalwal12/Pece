@@ -273,14 +273,67 @@ mod tests {
         assert_eq!(qr.payee_vpa, "bluetokai@okicici");
         assert_eq!(resolve_upi_launch_uri(Some(&qr), &qr.payee_vpa, &qr.payee_name, 28_000, ""), signed);
 
-        let p2p = "upi://pay?pa=rahul@okaxis&pn=Rahul%20Sharma&cu=INR";
+        let p2p = "upi://pay?pa=rahul@okaxis&pn=Rahul%20Sharma&mode=02&purpose=00&mc=0000&cu=INR";
         let p2p_qr = parse_upi_qr(p2p).expect("P2P QR should parse");
         assert!(!p2p_qr.is_verified_merchant);
         assert!(!p2p_qr.has_locked_amount);
         let built = resolve_upi_launch_uri(Some(&p2p_qr), "rahul@okaxis", "Rahul Sharma", 45_000, "Dinner");
-        assert!(built.starts_with("upi://pay?pa=rahul%40okaxis"));
-        assert!(built.contains("am=450.00"));
+        assert!(built.starts_with("upi://pay?pa=rahul@okaxis"));
+        assert!(built.contains("mode=02"));
+        assert!(built.contains("purpose=00"));
+        assert!(built.contains("mc=0000"));
+        assert!(built.contains("am=450"));
+        assert!(!built.contains("am=450.00"));
+        assert!(built.contains("tn=Dinner"));
         assert!(built.contains("cu=INR"));
+    }
+
+    #[test]
+    fn phonepe_sent_to_you_parses_as_income_with_sender_name_and_cross_handle_vpa_resolves() {
+        let mut state = default_seed_state();
+
+        // 1. PhonePe MessagingStyle incoming ₹1 and ₹5 notifications
+        let p1 = state.ingest_or_patch_alert(
+            r#"{"title":"Pulkit Khowal","body":"sent ₹1 to you.","sourceApp":"PhonePe"}"#,
+            TxnSource::UpiAlert,
+        );
+        let p5 = state.ingest_or_patch_alert(
+            r#"{"title":"Pulkit Khowal","body":"sent ₹5 to you.","sourceApp":"PhonePe"}"#,
+            TxnSource::UpiAlert,
+        );
+        assert_eq!(p1.accepted, 1);
+        assert_eq!(p5.accepted, 1);
+
+        let txn1 = state.transactions.iter().find(|t| t.amount_paise == 100).unwrap();
+        let txn5 = state.transactions.iter().find(|t| t.amount_paise == 500).unwrap();
+        assert_eq!(txn1.txn_kind, TxnKind::Income);
+        assert_eq!(txn5.txn_kind, TxnKind::Income);
+        assert_eq!(txn1.title, "Pulkit Khowal");
+        assert_eq!(txn5.title, "Pulkit Khowal");
+
+        // 2. Scanning 7300372323@axl saves both @axl and phone:7300372323 -> Pulkit Khowal
+        let _att = state.create_payment_attempt(
+            Some("upi://pay?pa=7300372323@axl&pn=Pulkit%20Khowal&mode=02&purpose=00&mc=0000".into()),
+            "7300372323@axl",
+            "Pulkit Khowal",
+            1_000,
+            Category::Transfer,
+            "",
+            false,
+        );
+        let sent10 = state.ingest_or_patch_alert(
+            r#"{"title":"Money transfer successful","body":"₹10 has been sent to 7300372323@ptaxis","sourceApp":"PhonePe"}"#,
+            TxnSource::UpiAlert,
+        );
+        assert_eq!(sent10.accepted, 1);
+        let txn10 = state
+            .transactions
+            .iter()
+            .find(|t| t.amount_paise == 1_000)
+            .expect("₹10 txn logged");
+        assert_eq!(txn10.txn_kind, TxnKind::Expense);
+        assert_eq!(txn10.title, "Pulkit Khowal");
+        assert!(!txn10.needs_review);
     }
 
     #[test]

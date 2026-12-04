@@ -1,6 +1,6 @@
 use crate::parser::{
-    infer_category_and_brand, parse_csv_statement, parse_upi_or_sms_alert,
-    parsed_alert_to_transaction, sha256_hex, GuardVerdict,
+    extract_indian_phone_from_vpa, infer_category_and_brand, parse_csv_statement,
+    parse_upi_or_sms_alert, parsed_alert_to_transaction, sha256_hex, GuardVerdict,
 };
 use crate::types::{
     BudgetUsage, Category, CheckInSummary, Confidence, CopilotState, IngestOutcome,
@@ -272,6 +272,17 @@ impl CopilotState {
             updated_at_ist: self.reference_now_ist.clone(),
         };
         self.payment_attempts.insert(0, attempt.clone());
+        if !attempt.payee_vpa.is_empty()
+            && !attempt.payee_name.eq_ignore_ascii_case(&attempt.payee_vpa)
+        {
+            self.remember_vpa_mapping(
+                &attempt.payee_vpa,
+                &attempt.payee_name,
+                category,
+                TxnKind::Expense,
+                false,
+            );
+        }
         attempt
     }
 
@@ -344,6 +355,15 @@ impl CopilotState {
         self.payment_attempts[pos].status = PaymentAttemptStatus::UserConfirmed;
         self.payment_attempts[pos].linked_txn_id = Some(txn.id.clone());
         self.payment_attempts[pos].updated_at_ist = self.reference_now_ist.clone();
+        if !att.payee_vpa.is_empty() && !txn.title.eq_ignore_ascii_case(&att.payee_vpa) {
+            self.remember_vpa_mapping(
+                &att.payee_vpa,
+                &txn.title,
+                att.category,
+                TxnKind::Expense,
+                false,
+            );
+        }
         Some(txn)
     }
 
@@ -625,7 +645,33 @@ impl CopilotState {
                     };
                 }
 
-                // Check 4: Standalone transaction with 10m duplicate & anomaly checks.
+                // Check 4: Resolve cross-handle phone VPA from earlier transactions if still unknown,
+                // then insert standalone transaction with 10m duplicate & anomaly checks.
+                if candidate.needs_review {
+                    if let Some(phone) = extract_indian_phone_from_vpa(&candidate.vpa) {
+                        if let Some(known) = self.transactions.iter().find(|ex| {
+                            !ex.needs_review
+                                && !ex.title.contains('@')
+                                && !ex.title.eq_ignore_ascii_case("You")
+                                && !ex.title.eq_ignore_ascii_case("Local Merchant")
+                                && extract_indian_phone_from_vpa(&ex.vpa).as_deref()
+                                    == Some(phone.as_str())
+                        }) {
+                            let resolved_name = known.title.clone();
+                            candidate.title = resolved_name.clone();
+                            candidate.merchant = resolved_name.clone();
+                            candidate.needs_review = false;
+                            candidate.confidence = Confidence::High;
+                            let (_, brand_key, _) = infer_category_and_brand(
+                                &candidate.title,
+                                &candidate.vpa,
+                                "",
+                                candidate.txn_kind,
+                            );
+                            candidate.brand_key = brand_key;
+                        }
+                    }
+                }
                 let title = candidate.title.clone();
                 let (added, was_dup, was_review) = self.insert_checked_transaction(candidate);
                 if !added {
@@ -836,6 +882,144 @@ impl CopilotState {
         outcome
     }
 
+    fn upsert_mapping_key(
+        &mut self,
+        key: &str,
+        display_title: &str,
+        category: Category,
+        txn_kind: TxnKind,
+        is_autopay: bool,
+    ) {
+        let clean_key = key.trim().to_ascii_lowercase();
+        let clean_title = display_title.trim();
+        if clean_key.is_empty() || clean_title.is_empty() {
+            return;
+        }
+        if let Some(existing) = self
+            .merchant_mappings
+            .iter_mut()
+            .find(|m| m.vpa_or_key.eq_ignore_ascii_case(&clean_key))
+        {
+            existing.display_title = clean_title.to_string();
+            existing.category = category;
+            existing.txn_kind = txn_kind;
+            existing.is_autopay = is_autopay;
+            existing.updated_at = self.reference_now_ist.clone();
+        } else {
+            self.merchant_mappings.push(MerchantMapping {
+                vpa_or_key: clean_key,
+                display_title: clean_title.to_string(),
+                category,
+                txn_kind,
+                is_autopay,
+                updated_at: self.reference_now_ist.clone(),
+            });
+        }
+    }
+
+    pub fn remember_vpa_mapping(
+        &mut self,
+        vpa_or_key: &str,
+        display_title: &str,
+        category: Category,
+        txn_kind: TxnKind,
+        is_autopay: bool,
+    ) {
+        let clean_title = display_title.trim();
+        if clean_title.is_empty()
+            || clean_title.contains('@')
+            || clean_title.eq_ignore_ascii_case("You")
+            || clean_title.eq_ignore_ascii_case("Local Merchant")
+        {
+            return;
+        }
+        self.upsert_mapping_key(vpa_or_key, clean_title, category, txn_kind, is_autopay);
+        if let Some(phone) = extract_indian_phone_from_vpa(vpa_or_key) {
+            self.upsert_mapping_key(
+                &format!("phone:{phone}"),
+                clean_title,
+                category,
+                txn_kind,
+                is_autopay,
+            );
+        }
+    }
+
+    /// Repairs legacy on-device alert rows where older parser bugs stored "You" or "Local Merchant".
+    pub fn repair_legacy_alert_titles(&mut self) -> bool {
+        let mut changed = false;
+        let snapshot = self.transactions.clone();
+        for t in &mut self.transactions {
+            if t.source != TxnSource::UpiAlert && t.source != TxnSource::SimulatedUpi {
+                continue;
+            }
+            let is_bad_you = t.title.trim().eq_ignore_ascii_case("you")
+                || t.merchant.trim().eq_ignore_ascii_case("you");
+            let is_local_merchant = t.title.trim().eq_ignore_ascii_case("local merchant")
+                || t.merchant.trim().eq_ignore_ascii_case("local merchant");
+            if !is_bad_you && !is_local_merchant {
+                continue;
+            }
+
+            if is_bad_you && t.txn_kind == TxnKind::Expense {
+                t.txn_kind = TxnKind::Income;
+                t.category = Category::Salary;
+                changed = true;
+            }
+
+            let vpa_lower = t.vpa.trim().to_ascii_lowercase();
+            let phone_opt = extract_indian_phone_from_vpa(&vpa_lower);
+            let mapped = self
+                .merchant_mappings
+                .iter()
+                .find(|m| !vpa_lower.is_empty() && m.vpa_or_key.eq_ignore_ascii_case(&vpa_lower))
+                .or_else(|| {
+                    phone_opt.as_ref().and_then(|p| {
+                        let pk = format!("phone:{p}");
+                        self.merchant_mappings
+                            .iter()
+                            .find(|m| m.vpa_or_key.eq_ignore_ascii_case(&pk))
+                    })
+                })
+                .map(|m| m.display_title.clone())
+                .or_else(|| {
+                    phone_opt.as_ref().and_then(|p| {
+                        snapshot
+                            .iter()
+                            .find(|o| {
+                                !o.title.eq_ignore_ascii_case("you")
+                                    && !o.title.eq_ignore_ascii_case("local merchant")
+                                    && !o.title.contains('@')
+                                    && extract_indian_phone_from_vpa(&o.vpa).as_deref()
+                                        == Some(p.as_str())
+                            })
+                            .map(|o| o.title.clone())
+                    })
+                });
+
+            if let Some(real_name) = mapped {
+                t.title = real_name.clone();
+                t.merchant = real_name;
+                t.needs_review = false;
+                t.confidence = Confidence::High;
+                changed = true;
+            } else if !vpa_lower.is_empty() {
+                t.title = vpa_lower.clone();
+                t.merchant = vpa_lower;
+                changed = true;
+            } else if is_bad_you {
+                t.title = "UPI Sender".into();
+                t.merchant = "UPI Sender".into();
+                t.needs_review = true;
+                changed = true;
+            }
+        }
+        if changed {
+            self.refresh_budget_alert_flags();
+        }
+        changed
+    }
+
     /// Teaches VPA Auto-Memory and retroactively resolves matching pending Inbox transactions.
     pub fn resolve_inbox_item(
         &mut self,
@@ -867,31 +1051,20 @@ impl CopilotState {
         let (_, brand_key, _) =
             infer_category_and_brand(clean_title, &target_vpa_or_key, "", txn_kind);
 
-        if let Some(existing) = self
-            .merchant_mappings
-            .iter_mut()
-            .find(|m| m.vpa_or_key.eq_ignore_ascii_case(&target_vpa_or_key))
-        {
-            existing.display_title = clean_title.to_string();
-            existing.category = category;
-            existing.txn_kind = txn_kind;
-            existing.is_autopay = is_autopay;
-            existing.updated_at = self.reference_now_ist.clone();
-        } else {
-            self.merchant_mappings.push(MerchantMapping {
-                vpa_or_key: target_vpa_or_key.clone(),
-                display_title: clean_title.to_string(),
-                category,
-                txn_kind,
-                is_autopay,
-                updated_at: self.reference_now_ist.clone(),
-            });
-        }
+        self.remember_vpa_mapping(&target_vpa_or_key, clean_title, category, txn_kind, is_autopay);
 
+        let target_phone = extract_indian_phone_from_vpa(&target_vpa_or_key);
         let mut updated = 0usize;
         for t in &mut self.transactions {
             let matches_key = (!t.vpa.is_empty() && t.vpa.eq_ignore_ascii_case(&target_vpa_or_key))
-                || t.merchant.eq_ignore_ascii_case(&target_vpa_or_key);
+                || t.merchant.eq_ignore_ascii_case(&target_vpa_or_key)
+                || target_phone
+                    .as_ref()
+                    .map(|p| {
+                        !t.vpa.is_empty()
+                            && extract_indian_phone_from_vpa(&t.vpa).as_deref() == Some(p.as_str())
+                    })
+                    .unwrap_or(false);
             if t.id == txn_id || (t.needs_review && matches_key) {
                 t.title = clean_title.to_string();
                 t.merchant = clean_title.to_string();

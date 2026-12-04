@@ -36,6 +36,7 @@ impl<R: Runtime> PeceNative<R> {
             } else {
                 "desktop_fallback".into()
             },
+            copied_vpa: None,
             error: Some("UPI app launch requires an Android or iOS UPI handler.".into()),
         })
     }

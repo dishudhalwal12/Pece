@@ -70,6 +70,47 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn format_upi_amount_param(paise: i64) -> String {
+    let rupees = paise / 100;
+    let rem = paise % 100;
+    if rem == 0 {
+        format!("{rupees}")
+    } else {
+        format!("{rupees}.{rem:02}")
+    }
+}
+
+pub fn encode_upi_vpa(vpa: &str) -> String {
+    let mut out = String::with_capacity(vpa.len());
+    for byte in vpa.trim().as_bytes() {
+        let ch = *byte as char;
+        if ch.is_ascii_alphanumeric() || matches!(ch, '@' | '-' | '_' | '.' | '~') {
+            out.push(ch);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+pub fn extract_indian_phone_from_vpa(vpa: &str) -> Option<String> {
+    let handle = vpa.trim().split('@').next()?.trim();
+    let digits: String = handle.chars().filter(|c| c.is_ascii_digit()).collect();
+    if handle.len() == 10
+        && digits.len() == 10
+        && matches!(digits.chars().next(), Some('6'..='9'))
+    {
+        return Some(digits);
+    }
+    if handle.len() == 12
+        && digits.len() == 12
+        && digits.starts_with("91")
+        && matches!(digits.chars().nth(2), Some('6'..='9'))
+    {
+        return Some(digits[2..].to_string());
+    }
+    None
+}
 pub fn encode_uri_component(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for byte in input.as_bytes() {
@@ -171,13 +212,11 @@ pub fn build_standard_upi_uri(
 ) -> String {
     let mut uri = format!(
         "upi://pay?pa={}&pn={}&cu=INR",
-        encode_uri_component(payee_vpa.trim()),
+        encode_upi_vpa(payee_vpa),
         encode_uri_component(payee_name.trim())
     );
     if amount_paise > 0 {
-        let rupees = amount_paise / 100;
-        let rem = amount_paise % 100;
-        uri.push_str(&format!("&am={rupees}.{rem:02}"));
+        uri.push_str(&format!("&am={}", format_upi_amount_param(amount_paise)));
     }
     if !note.trim().is_empty() {
         uri.push_str(&format!("&tn={}", encode_uri_component(note.trim())));
@@ -196,14 +235,68 @@ pub fn resolve_upi_launch_uri(
         if parsed_qr.is_verified_merchant {
             return parsed_qr.raw_payload.clone();
         }
+        // Preserve all scanned P2P QR parameters (mode, purpose, mc, orgid, cu, pa with literal @, etc.)
+        if let Some((base, query)) = parsed_qr.raw_payload.split_once('?') {
+            let mut pairs: Vec<(String, String)> = Vec::new();
+            let mut has_am = false;
+            let mut has_tn = false;
+            let mut has_cu = false;
+            for pair in query.split('&') {
+                if pair.is_empty() {
+                    continue;
+                }
+                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                let key_lower = k.trim().to_ascii_lowercase();
+                match key_lower.as_str() {
+                    "pa" => {
+                        let raw_pa = percent_decode(v);
+                        let clean_pa = if raw_pa.is_empty() { edited_vpa } else { raw_pa.as_str() };
+                        pairs.push((k.trim().to_string(), encode_upi_vpa(clean_pa)));
+                    }
+                    "am" => {
+                        if edited_paise > 0 {
+                            pairs.push((k.trim().to_string(), format_upi_amount_param(edited_paise)));
+                            has_am = true;
+                        }
+                    }
+                    "tn" => {
+                        if !edited_note.trim().is_empty() {
+                            pairs.push((k.trim().to_string(), encode_uri_component(edited_note.trim())));
+                            has_tn = true;
+                        }
+                    }
+                    "cu" => {
+                        has_cu = true;
+                        pairs.push((k.trim().to_string(), v.trim().to_string()));
+                    }
+                    _ => pairs.push((k.trim().to_string(), v.trim().to_string())),
+                }
+            }
+            if !has_cu {
+                pairs.push(("cu".into(), "INR".into()));
+            }
+            if edited_paise > 0 && !has_am {
+                pairs.push(("am".into(), format_upi_amount_param(edited_paise)));
+            }
+            if !edited_note.trim().is_empty() && !has_tn {
+                pairs.push(("tn".into(), encode_uri_component(edited_note.trim())));
+            }
+            let query_out: Vec<String> =
+                pairs.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
+            return format!("{base}?{}", query_out.join("&"));
+        }
     }
     build_standard_upi_uri(edited_vpa, edited_name, edited_paise, edited_note)
 }
 
 #[derive(Debug, Deserialize)]
 struct ShortcutPayload {
-    #[serde(alias = "rawText", alias = "text")]
+    #[serde(alias = "rawText", alias = "text", default)]
     raw_text: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
     #[serde(alias = "sourceApp", alias = "packageName", default)]
     source_app: Option<String>,
     #[serde(default)]
@@ -525,6 +618,48 @@ pub fn extract_utr_reference(text: &str) -> Option<String> {
     None
 }
 
+fn is_placeholder_counterparty(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "" | "you"
+            | "your"
+            | "your account"
+            | "your a/c"
+            | "me"
+            | "self"
+            | "local merchant"
+            | "upi merchant"
+            | "unknown upi payee"
+    )
+}
+
+fn is_generic_notification_title(title: &str) -> bool {
+    let lower = title.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    [
+        "phonepe",
+        "gpay",
+        "google pay",
+        "paytm",
+        "bhim",
+        "cred",
+        "amazon pay",
+        "whatsapp",
+        "bank sms",
+        "money transfer successful",
+        "payment successful",
+        "payment received",
+        "transaction alert",
+        "alert",
+        "upi",
+    ]
+    .iter()
+    .any(|g| lower == *g || lower.starts_with(&format!("{g} ")))
+}
+
 fn extract_merchant_phrase(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
     for marker in [" to ", " for ", " at ", " from ", " vpa ", " info "] {
@@ -545,7 +680,11 @@ fn extract_merchant_phrase(text: &str) -> String {
                 }
             }
             let sliced = candidate[..end_idx].trim();
-            if !sliced.is_empty() && sliced.len() <= 48 && !sliced.contains('@') {
+            if !sliced.is_empty()
+                && sliced.len() <= 48
+                && !sliced.contains('@')
+                && !is_placeholder_counterparty(sliced)
+            {
                 return clean_title_case(sliced);
             }
         }
@@ -568,12 +707,41 @@ fn clean_title_case(s: &str) -> String {
 
 fn detect_credit(raw_text: &str) -> bool {
     let lower = raw_text.to_ascii_lowercase();
-    let has_credit = ["credited", "received", "got ", "salary", "refunded", "deposited"]
-        .iter()
-        .any(|k| lower.contains(k));
-    let has_debit = ["debited", "spent", "paid", "sent ", "sent to", "transferred to", "autopay"]
-        .iter()
-        .any(|k| lower.contains(k));
+
+    // Explicit incoming P2P / credit markers take precedence over generic "sent " keywords
+    const EXPLICIT_CREDIT_MARKERS: &[&str] = &[
+        "to you",
+        "sent you",
+        "paid you",
+        "received from",
+        "received ₹",
+        "received rs",
+        "received inr",
+        "money received",
+        "credited",
+        "got ₹",
+        "got rs",
+        "salary",
+        "refunded",
+        "deposited",
+    ];
+    if EXPLICIT_CREDIT_MARKERS.iter().any(|k| lower.contains(k)) {
+        return true;
+    }
+
+    let has_credit = lower.contains("received");
+    let has_debit = [
+        "has been sent to",
+        "sent to ",
+        "debited",
+        "spent",
+        "paid",
+        "sent ",
+        "transferred to",
+        "autopay",
+    ]
+    .iter()
+    .any(|k| lower.contains(k));
     has_credit && !has_debit
 }
 
@@ -597,17 +765,48 @@ pub fn parse_upi_or_sms_alert(
     now_ist: &str,
 ) -> Result<ParsedAlert, GuardVerdict> {
     let trimmed = raw_input.trim();
-    let (raw_text, source_app, ts_opt) = if trimmed.starts_with('{') {
+    let (notif_title, body_text, raw_text, source_app, ts_opt) = if trimmed.starts_with('{') {
         match serde_json::from_str::<ShortcutPayload>(trimmed) {
-            Ok(p) => (
-                p.raw_text,
-                p.source_app.unwrap_or_else(|| "iOS_Shortcut".into()),
-                p.timestamp,
-            ),
-            Err(_) => (trimmed.to_string(), "UPI_ALERT".into(), None),
+            Ok(p) => {
+                let t = p.title.unwrap_or_default().trim().to_string();
+                let b = p.body.unwrap_or_default().trim().to_string();
+                let combined = if !p.raw_text.trim().is_empty() {
+                    p.raw_text
+                } else {
+                    match (t.is_empty(), b.is_empty()) {
+                        (false, false) => format!("{t} · {b}"),
+                        (false, true) => t.clone(),
+                        _ => b.clone(),
+                    }
+                };
+                (
+                    t,
+                    b,
+                    combined,
+                    p.source_app.unwrap_or_else(|| "iOS_Shortcut".into()),
+                    p.timestamp,
+                )
+            }
+            Err(_) => (String::new(), String::new(), trimmed.to_string(), "UPI_ALERT".into(), None),
         }
     } else {
-        (trimmed.to_string(), "UPI_ALERT".into(), None)
+        (String::new(), String::new(), trimmed.to_string(), "UPI_ALERT".into(), None)
+    };
+
+    // Infer title prefix from "Sender · body" when title wasn't separated
+    let effective_title = if !notif_title.is_empty() {
+        notif_title
+    } else if let Some((prefix, _)) = raw_text.split_once(" · ") {
+        prefix.trim().to_string()
+    } else {
+        String::new()
+    };
+    let effective_body = if !body_text.is_empty() {
+        body_text
+    } else if let Some((_, rest)) = raw_text.split_once(" · ") {
+        rest.trim().to_string()
+    } else {
+        raw_text.clone()
     };
 
     match run_privacy_noise_guard(&raw_text) {
@@ -623,19 +822,43 @@ pub fn parse_upi_or_sms_alert(
 
     let is_credit = detect_credit(&raw_text);
     let vpa = extract_vpa(&raw_text).unwrap_or_default();
+    let phone_key = extract_indian_phone_from_vpa(&vpa).map(|p| format!("phone:{p}"));
     let reference_id = extract_utr_reference(&raw_text).unwrap_or_default();
     let mut txn_kind = classify_txn_kind(&raw_text, &vpa, is_credit);
 
-    let extracted_name = extract_merchant_phrase(&raw_text);
-    let mapping_hit = mappings.iter().find(|m| {
-        (!vpa.is_empty() && m.vpa_or_key.eq_ignore_ascii_case(&vpa))
-            || (!extracted_name.is_empty()
-                && m.vpa_or_key.eq_ignore_ascii_case(&extracted_name))
-    });
+    let extracted_from_body = extract_merchant_phrase(&effective_body);
+    let extracted_name = if !extracted_from_body.is_empty() {
+        extracted_from_body
+    } else if !is_generic_notification_title(&effective_title)
+        && !is_placeholder_counterparty(&effective_title)
+        && !effective_title.contains('@')
+        && parse_indian_amount_to_paise(&effective_title).is_none()
+    {
+        clean_title_case(&effective_title)
+    } else {
+        extract_merchant_phrase(&raw_text)
+    };
+
+    let mapping_hit = mappings
+        .iter()
+        .find(|m| {
+            (!vpa.is_empty() && m.vpa_or_key.eq_ignore_ascii_case(&vpa))
+                || (!extracted_name.is_empty()
+                    && m.vpa_or_key.eq_ignore_ascii_case(&extracted_name))
+        })
+        .or_else(|| {
+            phone_key.as_ref().and_then(|pk| {
+                mappings
+                    .iter()
+                    .find(|m| m.vpa_or_key.eq_ignore_ascii_case(pk))
+            })
+        });
 
     let (title, merchant, category, is_autopay, needs_review, confidence, brand_key) =
         if let Some(m) = mapping_hit {
-            txn_kind = m.txn_kind;
+            if !is_credit {
+                txn_kind = m.txn_kind;
+            }
             let brand = infer_category_and_brand(&m.display_title, &vpa, &raw_text, txn_kind).1;
             (
                 m.display_title.clone(),
@@ -649,9 +872,6 @@ pub fn parse_upi_or_sms_alert(
         } else {
             let merchant_guess = if !extracted_name.is_empty() {
                 extracted_name.clone()
-            } else if !vpa.is_empty() {
-                // Unknown QR / raw VPA handle with no clear merchant name -> Inbox!
-                String::new()
             } else {
                 String::new()
             };
@@ -671,14 +891,10 @@ pub fn parse_upi_or_sms_alert(
             } else if !vpa.is_empty() {
                 vpa.clone()
             } else {
-                "Unknown UPI Payee".into()
+                "Unknown UPI".into()
             };
 
-            let display_title = if needs_review {
-                format!("UPI · {final_merchant}")
-            } else {
-                final_merchant.clone()
-            };
+            let display_title = final_merchant.clone();
 
             let conf = if !needs_review && (!reference_id.is_empty() || !vpa.is_empty()) {
                 Confidence::High

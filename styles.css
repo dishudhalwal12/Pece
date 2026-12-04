@@ -279,11 +279,27 @@ body.is-splash-entering .dock {
   flex: 0 0 auto;
   width: 100%;
   z-index: 4;
-  overflow: hidden;
+  overflow: visible;
+  padding-bottom: 72px;
+  margin-bottom: -72px;
   background: #000000;
-  border-bottom-left-radius: 38px;
-  border-bottom-right-radius: 38px;
   touch-action: none;
+  clip-path: inset(0px 0px calc(72px - var(--sheet-y, 0px)) 0px round 0 0 38px 38px);
+  will-change: clip-path;
+  transition: clip-path 0.32s var(--ease-spring);
+}
+
+.screen.is-overscrolling .sheet--wallet,
+.screen.is-overscrolling .sheet--activity,
+.screen.is-overscrolling .sheet--profile {
+  transition: clip-path 0.42s var(--ease-spring);
+}
+
+.screen.is-expanded .sheet--wallet,
+.screen.is-expanded .sheet--activity,
+.screen.is-expanded .sheet--profile {
+  clip-path: inset(0px 0px 72px 0px round 0 0 38px 38px) !important;
+  transition: none !important;
 }
 
 .sheet--ai {
@@ -312,16 +328,16 @@ body.is-splash-entering .dock {
   z-index: 4;
   width: 100%;
   overflow: hidden;
-  will-change: height;
-  transition: height 0.32s var(--ease-spring);
+  background: transparent;
 }
 
-.screen.is-overscrolling .sheet-collapse {
-  transition: height 0.42s var(--ease-spring);
+.screen.is-expanded .sheet-collapse {
+  height: 0px !important;
 }
 
 .sheet-hero {
   width: 100%;
+  contain: layout style paint;
   opacity: var(--hero-opacity, 1);
   transform: translate3d(0, var(--hero-dy, 0px), 0) scale(var(--hero-scale, 1));
   transform-origin: 50% 25%;
@@ -337,9 +353,13 @@ body.is-splash-entering .dock {
     transform 0.42s var(--ease-spring);
 }
 
-.screen.is-dragging .sheet-collapse,
+.screen.is-dragging .sheet--wallet,
+.screen.is-dragging .sheet--activity,
+.screen.is-dragging .sheet--profile,
 .screen.is-dragging .sheet-hero,
-.screen.is-dragging .pull-aurora {
+.screen.is-dragging .pull-aurora,
+.screen.is-dragging .grab-handle-hit,
+.screen.is-dragging .tray {
   transition: none !important;
 }
 
@@ -396,10 +416,24 @@ body.is-splash-entering .dock {
   justify-content: center;
   width: 100%;
   height: 22px;
-  padding-bottom: 8px;
+  padding: 0 0 8px;
   background: transparent;
   touch-action: none;
   cursor: grab;
+  transform: translate3d(0, var(--sheet-y, 0px), 0);
+  will-change: transform;
+  transition: transform 0.32s var(--ease-spring);
+}
+
+.screen.is-overscrolling .grab-handle-hit,
+.screen.is-overscrolling .tray {
+  transition: transform 0.42s var(--ease-spring);
+}
+
+.screen.is-expanded .grab-handle-hit,
+.screen.is-expanded .tray {
+  transform: translate3d(0, 0, 0) !important;
+  transition: none !important;
 }
 
 .grab-handle-hit:active {
@@ -434,20 +468,25 @@ body.is-splash-entering .dock {
   margin-top: -38px;
   padding: 49px 14px 0;
   z-index: 2;
-  overflow: hidden;
+  overflow: visible;
+  contain: layout style paint;
   background: linear-gradient(180deg, #f7f7f9 0%, #fcfcfd 72%, #ffffff 100%);
+  transform: translate3d(0, var(--sheet-y, 0px), 0);
+  will-change: transform;
+  transition: transform 0.32s var(--ease-spring);
 }
 
-.tray::before {
-  position: absolute;
-  inset: 0;
-  z-index: 0;
-  background-image: url("assets/grain.svg");
-  background-size: 180px 180px;
-  opacity: 0.015;
-  pointer-events: none;
+.screen--wallet .tray--wallet::after,
+.screen--activity .tray--activity::after,
+.screen--profile .tray--profile::after {
   content: "";
-  mix-blend-mode: multiply;
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 100%;
+  height: 620px;
+  background: #ffffff;
+  pointer-events: none;
 }
 
 .tray--ai {
@@ -516,6 +555,7 @@ body.is-splash-entering .dock {
   backdrop-filter: blur(8px);
   -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000000 55%, #000000 100%);
   mask-image: linear-gradient(to bottom, transparent 0%, #000000 55%, #000000 100%);
+  will-change: transform;
   pointer-events: none;
 }
 
@@ -874,6 +914,7 @@ body.is-splash-entering .dock {
   min-height: 66px;
   padding: 0 15px 0 17px;
   overflow: hidden;
+  contain: layout style paint;
   border-radius: 22px;
   transition: transform 0.12s ease-out;
 }
@@ -912,8 +953,22 @@ body.is-splash-entering .dock {
   white-space: nowrap;
 }
 
-.tx-amount--in {
+.tx-card--light .tx-amount--in {
   color: #16a34a;
+}
+
+.tx-card--black .tx-amount--in,
+.tx-card--black .sent-amount.tx-amount--in {
+  color: #22c55e;
+}
+
+.tx-card--light .tx-amount--out {
+  color: #dc1e2e;
+}
+
+.tx-card--black .tx-amount--out,
+.tx-card--black .sent-amount.tx-amount--out {
+  color: #ff3b30;
 }
 
 .tx-badge {
@@ -942,8 +997,9 @@ body.is-splash-entering .dock {
 }
 
 .tx-badge--salary {
-  border: 1px solid rgba(5, 150, 105, 0.16);
-  background: #ecfdf5;
+  border: 1px solid rgba(16, 185, 129, 0.38);
+  background: #064e3b;
+  box-shadow: inset 0 1px 0 rgba(16, 185, 129, 0.32), 0 2px 8px rgba(6, 78, 59, 0.28);
 }
 
 .tx-badge--swiggy {

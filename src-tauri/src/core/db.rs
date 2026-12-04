@@ -339,7 +339,7 @@ impl Database {
             })?
             .collect::<SqlResult<Vec<_>>>()?;
 
-        Ok(CopilotState {
+        let mut state = CopilotState {
             reference_now_ist,
             transactions,
             payment_attempts,
@@ -350,7 +350,9 @@ impl Database {
             privacy_stats,
             settings,
             agent_runs,
-        })
+        };
+        state.repair_legacy_alert_titles();
+        Ok(state)
     }
 
     pub fn save_state(&mut self, state: &CopilotState) -> SqlResult<()> {

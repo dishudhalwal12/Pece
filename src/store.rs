@@ -132,25 +132,34 @@ pub fn hydrate_state_async(on_hydrated: fn()) {
     if has_tauri_internals() {
         spawn_local(async move {
             let empty_args = js_sys::Object::new();
-            if let Ok(res) = invoke_tauri_async("load_copilot_state", empty_args.into()).await {
+            if let Some(res) = invoke_tauri_async("load_copilot_state", empty_args.into()).await.ok() {
                 if let Ok(json_str) = js_sys::JSON::stringify(&res) {
                     if let Some(raw) = json_str.as_string() {
-                        if let Ok(loaded) = serde_json::from_str::<CopilotState>(&raw) {
+                        if let Ok(mut loaded) = serde_json::from_str::<CopilotState>(&raw) {
+                            let repaired = loaded.repair_legacy_alert_titles();
                             COPILOT_STATE.with(|c| *c.borrow_mut() = loaded);
+                            if repaired {
+                                persist_state();
+                            }
                             on_hydrated();
                             return;
                         }
                     }
                 }
             }
-            if let Some(local) = load_from_local_storage() {
+            if let Some(mut local) = load_from_local_storage() {
+                local.repair_legacy_alert_titles();
                 COPILOT_STATE.with(|c| *c.borrow_mut() = local);
             }
             on_hydrated();
         });
     } else {
-        if let Some(local) = load_from_local_storage() {
+        if let Some(mut local) = load_from_local_storage() {
+            let repaired = local.repair_legacy_alert_titles();
             COPILOT_STATE.with(|c| *c.borrow_mut() = local);
+            if repaired {
+                persist_state();
+            }
         } else {
             persist_state();
         }
@@ -254,6 +263,8 @@ pub struct NativeLaunchUpiResponse {
     #[serde(default)]
     pub mode: String,
     #[serde(default)]
+    pub copied_vpa: Option<String>,
+    #[serde(default)]
     pub error: Option<String>,
 }
 
@@ -282,6 +293,10 @@ pub struct NativePlatformInfo {
 struct NativeAlertPayload {
     #[serde(default)]
     alert_id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    body: String,
     raw_text: String,
     #[serde(default)]
     source_app: String,
@@ -328,37 +343,54 @@ pub fn invoke_native_scan_qr(
 
 pub fn invoke_native_launch_upi(
     uri: String,
-    on_done: impl FnOnce(bool, String, Option<String>) + 'static,
+    on_done: impl FnOnce(bool, String, Option<String>, Option<String>) + 'static,
 ) {
     if !has_tauri_internals() {
-        on_done(false, "web_preview".into(), None);
+        on_done(false, "web_preview".into(), None, None);
         return;
     }
     spawn_local(async move {
         let payload = serde_json::json!({ "uri": uri });
         let Ok(js_str) = serde_json::to_string(&payload) else {
-            on_done(false, "serialize_error".into(), None);
+            on_done(false, "serialize_error".into(), None, None);
             return;
         };
         let Ok(js_val) = js_sys::JSON::parse(&js_str) else {
-            on_done(false, "json_error".into(), None);
+            on_done(false, "json_error".into(), None, None);
             return;
         };
         match invoke_tauri_async("plugin:pece-native|launch_upi_intent", js_val).await {
             Ok(val) => {
                 if let Some(parsed) = parse_js_value::<NativeLaunchUpiResponse>(val) {
-                    on_done(parsed.launched, parsed.mode, parsed.error);
+                    on_done(parsed.launched, parsed.mode, parsed.copied_vpa, parsed.error);
                 } else {
-                    on_done(false, "parse_error".into(), None);
+                    on_done(false, "parse_error".into(), None, None);
                 }
             }
             Err(err) => on_done(
                 false,
                 "error".into(),
+                None,
                 err.as_string(),
             ),
         }
     });
+}
+
+pub fn copy_text_to_clipboard(text: &str) {
+    let Some(win) = web_sys::window() else {
+        return;
+    };
+    let nav: JsValue = win.navigator().into();
+    if let Ok(clip) = js_sys::Reflect::get(&nav, &JsValue::from_str("clipboard")) {
+        if !clip.is_undefined() && !clip.is_null() {
+            if let Ok(write_fn) = js_sys::Reflect::get(&clip, &JsValue::from_str("writeText")) {
+                if let Ok(func) = write_fn.dyn_into::<js_sys::Function>() {
+                    let _ = func.call1(&clip, &JsValue::from_str(text));
+                }
+            }
+        }
+    }
 }
 
 pub fn invoke_native_platform_info(on_done: impl FnOnce(NativePlatformInfo) + 'static) {
@@ -447,6 +479,8 @@ pub fn drain_and_ingest_native_alerts(on_done: impl FnOnce(usize, usize) + 'stat
             let mut state = cell.borrow_mut();
             for a in &resp.alerts {
                 let payload = serde_json::json!({
+                    "title": a.title,
+                    "body": a.body,
                     "rawText": a.raw_text,
                     "sourceApp": a.source_app,
                     "timestamp": a.timestamp,

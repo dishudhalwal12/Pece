@@ -8,22 +8,47 @@ import android.service.notification.StatusBarNotification
 import androidx.core.app.NotificationCompat
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
-import java.util.UUID
 
 internal object PeceAlertBuffer {
     const val PREFS_NAME = "pece_native_prefs"
     private const val KEY_QUEUE = "pending_alerts_json"
+    private const val KEY_RECENT_MSG_KEYS = "recent_msg_keys_json"
     const val KEY_SERVICE_CONNECTED = "service_connected"
     private const val MAX_ITEMS = 50
+    private const val MAX_RECENT_KEYS = 200
     private val lock = Any()
 
-    fun enqueue(context: Context, item: JSONObject) {
+    fun enqueueIfNew(context: Context, dedupeKey: String, item: JSONObject): Boolean {
         synchronized(lock) {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val recentRaw = prefs.getString(KEY_RECENT_MSG_KEYS, "[]") ?: "[]"
+            val recentArr = try {
+                JSONArray(recentRaw)
+            } catch (_: Exception) {
+                JSONArray()
+            }
+            for (i in 0 until recentArr.length()) {
+                if (recentArr.optString(i) == dedupeKey) {
+                    return false
+                }
+            }
+            recentArr.put(dedupeKey)
+            val trimmedKeys = if (recentArr.length() > MAX_RECENT_KEYS) {
+                val next = JSONArray()
+                val start = recentArr.length() - MAX_RECENT_KEYS
+                for (i in start until recentArr.length()) {
+                    next.put(recentArr.get(i))
+                }
+                next
+            } else {
+                recentArr
+            }
+
             val existingRaw = prefs.getString(KEY_QUEUE, "[]") ?: "[]"
             val arr = try {
                 JSONArray(existingRaw)
@@ -41,7 +66,11 @@ internal object PeceAlertBuffer {
             } else {
                 arr
             }
-            prefs.edit().putString(KEY_QUEUE, trimmed.toString()).commit()
+            prefs.edit()
+                .putString(KEY_QUEUE, trimmed.toString())
+                .putString(KEY_RECENT_MSG_KEYS, trimmedKeys.toString())
+                .commit()
+            return true
         }
     }
 
@@ -98,7 +127,7 @@ class PeceNotificationListenerService : NotificationListenerService() {
         @Volatile
         internal var onNewAlertCallback: (() -> Unit)? = null
 
-        // Exact 24 payment, UPI & banking app packages from Kharch
+        // Exact 24 payment, UPI & banking app packages
         private val PAYMENT_ALLOWLIST = mapOf(
             "com.phonepe.app" to "PhonePe",
             "com.google.android.apps.nbu.paisa.user" to "GPay",
@@ -126,7 +155,7 @@ class PeceNotificationListenerService : NotificationListenerService() {
             "com.naviapp" to "Navi"
         )
 
-        // Exact 6 SMS & messaging app packages from Kharch
+        // Exact 6 SMS & messaging app packages
         private val SMS_ALLOWLIST = mapOf(
             "com.google.android.apps.messaging" to "Google Messages",
             "com.samsung.android.messaging" to "Samsung Messages",
@@ -156,6 +185,11 @@ class PeceNotificationListenerService : NotificationListenerService() {
             sdf.timeZone = TimeZone.getTimeZone("Asia/Kolkata")
             return sdf.format(Date(epochMs))
         }
+
+        private fun sha256Short(input: String): String {
+            val bytes = MessageDigest.getInstance("SHA-256").digest(input.toByteArray())
+            return bytes.take(12).joinToString("") { "%02x".format(it) }
+        }
     }
 
     override fun onListenerConnected() {
@@ -175,6 +209,40 @@ class PeceNotificationListenerService : NotificationListenerService() {
         }
     }
 
+    private fun tryEnqueueCandidate(
+        pkg: String,
+        sourceApp: String,
+        isSmsApp: Boolean,
+        title: String,
+        body: String,
+        msgTimeMs: Long
+    ): Boolean {
+        val cleanTitle = title.trim()
+        val cleanBody = body.trim()
+        val combined = listOf(cleanTitle, cleanBody)
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .joinToString(" · ")
+        if (combined.isEmpty()) return false
+
+        // Strict local privacy guard before storage
+        if (IGNORE_PATTERN.containsMatchIn(combined)) return false
+        if (!AMOUNT_PATTERN.containsMatchIn(combined)) return false
+        if (isSmsApp && !BANK_KEYWORD_PATTERN.containsMatchIn(combined)) return false
+
+        val dedupeKey = sha256Short("$pkg|$msgTimeMs|$cleanTitle|$cleanBody")
+        val payload = JSONObject()
+            .put("alertId", dedupeKey)
+            .put("title", cleanTitle)
+            .put("body", cleanBody)
+            .put("rawText", combined)
+            .put("sourceApp", sourceApp)
+            .put("packageName", pkg)
+            .put("timestamp", formatIstIso(msgTimeMs))
+
+        return PeceAlertBuffer.enqueueIfNew(applicationContext, dedupeKey, payload)
+    }
+
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         val item = sbn ?: return
         val notification = item.notification ?: return
@@ -188,9 +256,11 @@ class PeceNotificationListenerService : NotificationListenerService() {
         val paymentLabel = PAYMENT_ALLOWLIST[lowerPkg]
         val smsLabel = SMS_ALLOWLIST[lowerPkg]
         if (paymentLabel == null && smsLabel == null) return
+        val sourceApp = paymentLabel ?: smsLabel ?: "Bank SMS"
+        val isSmsApp = smsLabel != null && paymentLabel == null
 
         val extras = notification.extras ?: return
-        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+        val extraTitle = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
         val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
         val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim().orEmpty()
         val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim().orEmpty()
@@ -198,37 +268,55 @@ class PeceNotificationListenerService : NotificationListenerService() {
             ?.mapNotNull { it?.toString()?.trim() }
             ?.filter { it.isNotEmpty() }
             ?: emptyList()
+
+        var anyQueued = false
+
+        // 1. MessagingStyle (e.g. PhonePe chat-style incoming alerts "sent ₹1 to you." + "sent ₹5 to you.")
         val messagingStyle = NotificationCompat.MessagingStyle
             .extractMessagingStyleFromNotification(notification)
-        val msgBody = messagingStyle?.messages?.lastOrNull()?.text?.toString()?.trim().orEmpty()
+        if (messagingStyle != null && messagingStyle.messages.isNotEmpty()) {
+            for (msg in messagingStyle.messages) {
+                val sender = msg.person?.name?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: extraTitle
+                val msgBody = msg.text?.toString()?.trim().orEmpty()
+                val msgTs = if (msg.timestamp > 0L) msg.timestamp else item.postTime
+                if (tryEnqueueCandidate(pkg, sourceApp, isSmsApp, sender, msgBody, msgTs)) {
+                    anyQueued = true
+                }
+            }
+            if (anyQueued) {
+                onNewAlertCallback?.invoke()
+            }
+            return
+        }
 
-        val body = when {
-            msgBody.isNotEmpty() -> msgBody
+        // 2. InboxStyle multi-line text lines if each line carries its own ₹ transaction
+        val lineMatches = textLines.filter { AMOUNT_PATTERN.containsMatchIn(it) }
+        if (lineMatches.size > 1) {
+            for ((idx, line) in lineMatches.withIndex()) {
+                if (tryEnqueueCandidate(pkg, sourceApp, isSmsApp, extraTitle, line, item.postTime + idx)) {
+                    anyQueued = true
+                }
+            }
+            if (anyQueued) {
+                onNewAlertCallback?.invoke()
+                return
+            }
+        }
+
+        // 3. Single flat notification body
+        val primaryBody = when {
             bigText.length >= text.length && bigText.isNotEmpty() -> bigText
             textLines.isNotEmpty() -> textLines.joinToString(" ")
             else -> text
         }
-
-        val combined = listOf(title, body, subText)
-            .filter { it.isNotEmpty() }
+        val bodyWithSub = listOf(primaryBody, subText)
+            .filter { it.isNotEmpty() && !it.equals(extraTitle, ignoreCase = true) }
             .distinct()
             .joinToString(" · ")
-        if (combined.isEmpty()) return
 
-        // Strict local privacy guard before storage
-        if (IGNORE_PATTERN.containsMatchIn(combined)) return
-        if (!AMOUNT_PATTERN.containsMatchIn(combined)) return
-        if (smsLabel != null && !BANK_KEYWORD_PATTERN.containsMatchIn(combined)) return
-
-        val sourceApp = paymentLabel ?: smsLabel ?: "Bank SMS"
-        val payload = JSONObject()
-            .put("alertId", UUID.randomUUID().toString())
-            .put("rawText", combined)
-            .put("sourceApp", sourceApp)
-            .put("packageName", pkg)
-            .put("timestamp", formatIstIso(item.postTime))
-
-        PeceAlertBuffer.enqueue(applicationContext, payload)
-        onNewAlertCallback?.invoke()
+        if (tryEnqueueCandidate(pkg, sourceApp, isSmsApp, extraTitle, bodyWithSub, item.postTime)) {
+            onNewAlertCallback?.invoke()
+        }
     }
 }

@@ -23,12 +23,26 @@ pub fn escape_html(raw: &str) -> String {
     out
 }
 
+pub fn current_user_avatar_src() -> &'static str {
+    "assets/avatar-profile.png"
+}
+
 fn brand_badge_html(t: &Transaction) -> String {
+    if t.txn_kind == TxnKind::SelfTransfer
+        || t.title.trim().eq_ignore_ascii_case("you")
+        || t.merchant.trim().eq_ignore_ascii_case("you")
+    {
+        return format!(
+            r##"<span class="tx-badge tx-badge--photo" aria-hidden="true"><img src="{}" alt="" draggable="false"></span>"##,
+            current_user_avatar_src()
+        );
+    }
+
     match t.brand_key.as_str() {
         "figma" => r##"<span class="tx-badge tx-badge--dark" aria-hidden="true"><svg viewBox="0 0 24 36" class="figma-mark"><path d="M6 0h6v12H6a6 6 0 0 1 0-12Z" fill="#F24E1E"/><path d="M12 0h6a6 6 0 0 1 0 12h-6V0Z" fill="#FF7262"/><path d="M6 12h6v12H6a6 6 0 0 1 0-12Z" fill="#A259FF"/><path d="M12 12h6a6 6 0 1 1-6 6v-6Z" fill="#1ABCFE"/><path d="M6 24h6v6a6 6 0 1 1-6-6Z" fill="#0ACF83"/></svg></span>"##.into(),
         "clave" => r##"<span class="tx-badge tx-badge--photo" aria-hidden="true"><img src="assets/avatar-clave.png" alt="" draggable="false"></span>"##.into(),
         "youtube" => r##"<span class="tx-badge tx-badge--dark" aria-hidden="true"><svg viewBox="0 0 28 20" class="yt-mark"><rect x="1" y="1" width="26" height="18" rx="5.2" fill="#FF0000"/><path d="M11.6 6.2v7.6l6.7-3.8-6.7-3.8Z" fill="#FFFFFF"/></svg></span>"##.into(),
-        "salary" => r##"<span class="tx-badge tx-badge--salary" aria-hidden="true"><svg viewBox="0 0 24 24" class="salary-mark"><path d="M7 5.5h10M7 9.5h10M12.6 5.5c2.1 0 3.4 1.25 3.4 3.2 0 2.05-1.45 3.35-3.85 3.35H8.2l6.9 6.7" fill="none" stroke="#059669" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M18.2 4.5v3.2m0-3.2-1.8 1.8m1.8-1.8 1.8 1.8" fill="none" stroke="#10B981" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/></svg></span>"##.into(),
+        "salary" => r##"<span class="tx-badge tx-badge--salary" aria-hidden="true"><svg viewBox="0 0 24 24" class="salary-mark"><path d="M12 4 4.5 8.5h15L12 4Z" fill="#FFFFFF"/><rect x="4.5" y="9.2" width="15" height="1.5" rx="0.6" fill="#A7F3D0"/><rect x="6" y="11.6" width="2.4" height="5.4" rx="0.6" fill="#FFFFFF"/><rect x="10.8" y="11.6" width="2.4" height="5.4" rx="0.6" fill="#FFFFFF"/><rect x="15.6" y="11.6" width="2.4" height="5.4" rx="0.6" fill="#FFFFFF"/><rect x="4" y="17.8" width="16" height="2" rx="0.8" fill="#FFFFFF"/></svg></span>"##.into(),
         "spotify" => r##"<span class="tx-badge tx-badge--dark" aria-hidden="true"><svg viewBox="0 0 24 24" class="spotify-mark"><circle cx="12" cy="12" r="10.5" fill="#1ED760"/><g transform="rotate(-7 12 12)" fill="none" stroke="#000000" stroke-linecap="round"><path d="M6.2 9.1c3.9-1.15 8.4-.72 11.8 1.2" stroke-width="2.1"/><path d="M7.2 12.4c3.2-.9 6.8-.55 9.7 1.02" stroke-width="1.85"/><path d="M8.2 15.6c2.5-.62 5.3-.36 7.5.85" stroke-width="1.6"/></g></svg></span>"##.into(),
         "swiggy" => r##"<span class="tx-badge tx-badge--swiggy" aria-hidden="true"><svg viewBox="0 0 36 36" class="swiggy-mark"><path d="M18 7c-4.7 0-8.2 3.45-8.2 7.95 0 5.3 6 12.1 7.55 13.75a.88.88 0 0 0 1.3 0C20.2 27.05 26.2 20.25 26.2 14.95 26.2 10.45 22.7 7 18 7Z" fill="#FFFFFF"/><path d="M20.65 12.55c-.65-.52-1.65-.8-2.65-.8-1.65 0-2.75.78-2.75 1.92 0 1.1.85 1.62 2.38 1.92l.7.15c1.05.22 1.56.52 1.56 1.12 0 .74-.76 1.22-1.88 1.22-1.02 0-1.86-.36-2.42-1.06" fill="none" stroke="#FC8019" stroke-width="2.1" stroke-linecap="round"/></svg></span>"##.into(),
         "uber" => r##"<span class="tx-badge tx-badge--uber-badge" aria-hidden="true"><svg viewBox="0 0 36 36" class="uber-mark"><rect width="36" height="36" rx="18" fill="#000000"/><text x="18" y="21.5" text-anchor="middle" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', Arial, sans-serif" font-size="10.2" font-weight="700" letter-spacing="-0.35">Uber</text></svg></span>"##.into(),
@@ -76,7 +90,8 @@ fn render_tx_card(t: &Transaction, is_activity: bool) -> String {
     let amt_str = format_inr_signed(t.amount_paise, t.txn_kind);
     let amt_cls = match t.txn_kind {
         TxnKind::Income => "tx-amount tx-amount--in",
-        _ => "tx-amount",
+        TxnKind::Expense | TxnKind::Investment => "tx-amount tx-amount--out",
+        TxnKind::SelfTransfer => "tx-amount",
     };
 
     let cat_attr = if t.txn_kind == TxnKind::Income {
@@ -103,8 +118,13 @@ fn render_tx_card(t: &Transaction, is_activity: bool) -> String {
 
     if t.brand_key == "sent" && dark {
         let meta = escape_html(&t.notes);
+        let sent_amt_cls = match t.txn_kind {
+            TxnKind::Income => "sent-amount tx-amount--in",
+            TxnKind::Expense | TxnKind::Investment => "sent-amount tx-amount--out",
+            TxnKind::SelfTransfer => "sent-amount",
+        };
         return format!(
-            r#"<article class="{cls} sent-card" data-txn-id="{id}" data-category="{cat_attr}" data-flagged="{flagged_attr}" data-autopay="{autopay_attr}" data-search="{search_blob}">{badge}<div class="sent-copy"><p class="sent-title">{title}</p><p class="sent-meta">{meta}</p></div>{flag}<p class="sent-amount">{amt_str}</p></article>"#
+            r#"<article class="{cls} sent-card" data-txn-id="{id}" data-category="{cat_attr}" data-flagged="{flagged_attr}" data-autopay="{autopay_attr}" data-search="{search_blob}">{badge}<div class="sent-copy"><p class="sent-title">{title}</p><p class="sent-meta">{meta}</p></div>{flag}<p class="{sent_amt_cls}">{amt_str}</p></article>"#
         );
     }
 
