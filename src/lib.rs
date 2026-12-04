@@ -1,0 +1,1659 @@
+//! Pece · interaction layer
+//!
+//! Static semantic HTML + precision CSS own the visual frame; this Rust/WASM
+//! module drives the splash handoff, 1:1 finger-tracking collapsible sheets,
+//! opaque native iOS push/pop tab transitions, activity filters, AI prompt
+//! state, and native Tauri v2 haptics.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use wasm_bindgen::prelude::*;
+use wasm_bindgen::JsCast;
+use web_sys::{
+    Document, Element, Event, EventTarget, HtmlElement, HtmlInputElement, KeyboardEvent,
+    PointerEvent, TouchEvent, UrlSearchParams, Window,
+};
+
+thread_local! {
+    static STARTED: Cell<bool> = const { Cell::new(false) };
+    static TOAST_GENERATION: Cell<u32> = const { Cell::new(0) };
+    static SCREEN_GENERATION: Cell<u32> = const { Cell::new(0) };
+    static CURRENT_SCREEN: RefCell<String> = RefCell::new("wallet".to_string());
+    static NOOP_FN: Closure<dyn FnMut(JsValue)> = Closure::new(|_: JsValue| {});
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DragSource {
+    None,
+    HandleOrBar,
+    SheetSurface,
+    ScrollPull,
+}
+
+struct SheetState {
+    p: f64,          // 1.0 = normal hero open, 0.0 = collapsed hero / expanded tray
+    overscroll: f64, // 0.0..72.0 when pulling down past p = 1.0
+    dragging: bool,
+    source: DragSource,
+    start_y: f64,
+    last_y: f64,
+    last_t: f64,
+    velocity_y: f64,
+    start_p: f64,
+    start_overscroll: f64,
+    full_h: f64,
+    moved: bool,
+    gen: u32,
+}
+
+impl SheetState {
+    fn new(name: &'static str) -> Self {
+        Self {
+            p: 1.0,
+            overscroll: 0.0,
+            dragging: false,
+            source: DragSource::None,
+            start_y: 0.0,
+            last_y: 0.0,
+            last_t: 0.0,
+            velocity_y: 0.0,
+            start_p: 1.0,
+            start_overscroll: 0.0,
+            full_h: if name == "wallet" { 335.0 } else { 446.0 },
+            moved: false,
+            gen: 0,
+        }
+    }
+}
+
+thread_local! {
+    static WALLET_SHEET: Rc<RefCell<SheetState>> = Rc::new(RefCell::new(SheetState::new("wallet")));
+    static ACTIVITY_SHEET: Rc<RefCell<SheetState>> = Rc::new(RefCell::new(SheetState::new("activity")));
+}
+
+#[wasm_bindgen]
+pub fn start() {
+    if STARTED.with(|started| started.replace(true)) {
+        return;
+    }
+
+    let requested = window()
+        .and_then(|w| w.location().hash().ok())
+        .unwrap_or_default()
+        .trim_start_matches('#')
+        .to_string();
+
+    let initial = match requested.as_str() {
+        "wallet" | "ai" | "activity" => requested,
+        _ => "wallet".to_string(),
+    };
+
+    CURRENT_SCREEN.with(|cur| *cur.borrow_mut() = initial.clone());
+
+    wire_navigation();
+    wire_wallet_actions();
+    wire_ai();
+    wire_activity();
+    wire_sheets();
+    wire_companion_toggle();
+    wire_search();
+    wire_press_feedback();
+    wire_outside_dismissal();
+    wire_hash_changes();
+
+    for item in query_all(".activity-item") {
+        let _ = item.remove_attribute("hidden");
+    }
+    refresh_activity_filter();
+    apply_active_screen_immediately(&initial);
+    init_splash();
+}
+
+/* ───────────────────────────────── helpers ──────────────────────────────── */
+
+fn window() -> Option<Window> {
+    web_sys::window()
+}
+
+fn document() -> Document {
+    window()
+        .expect("Pece requires a window")
+        .document()
+        .expect("Pece requires a document")
+}
+
+fn query(selector: &str) -> Option<Element> {
+    document().query_selector(selector).ok().flatten()
+}
+
+fn query_all(selector: &str) -> Vec<Element> {
+    let mut result = Vec::new();
+    if let Ok(list) = document().query_selector_all(selector) {
+        for index in 0..list.length() {
+            if let Some(node) = list.item(index) {
+                if let Ok(element) = node.dyn_into::<Element>() {
+                    result.push(element);
+                }
+            }
+        }
+    }
+    result
+}
+
+fn data(element: &Element, key: &str) -> Option<String> {
+    element.get_attribute(&format!("data-{key}"))
+}
+
+fn set_text(selector: &str, value: &str) {
+    if let Some(element) = query(selector) {
+        element.set_text_content(Some(value));
+    }
+}
+
+fn now_ms() -> f64 {
+    window()
+        .and_then(|w| w.performance())
+        .map(|p| p.now())
+        .unwrap_or_else(js_sys::Date::now)
+}
+
+fn on(target: &EventTarget, event_name: &str, handler: impl FnMut(Event) + 'static) {
+    let callback = Closure::<dyn FnMut(Event)>::new(handler);
+    if target
+        .add_event_listener_with_callback(event_name, callback.as_ref().unchecked_ref())
+        .is_ok()
+    {
+        callback.forget();
+    }
+}
+
+fn on_with_options(
+    target: &EventTarget,
+    event_name: &str,
+    passive: bool,
+    handler: impl FnMut(Event) + 'static,
+) {
+    let callback = Closure::<dyn FnMut(Event)>::new(handler);
+    let opts = web_sys::AddEventListenerOptions::new();
+    opts.set_passive(passive);
+    if target
+        .add_event_listener_with_callback_and_add_event_listener_options(
+            event_name,
+            callback.as_ref().unchecked_ref(),
+            &opts,
+        )
+        .is_ok()
+    {
+        callback.forget();
+    }
+}
+
+fn on_element(element: &Element, event_name: &str, handler: impl FnMut(Event) + 'static) {
+    on(element.unchecked_ref::<EventTarget>(), event_name, handler);
+}
+
+fn on_window(event_name: &str, handler: impl FnMut(Event) + 'static) {
+    if let Some(window) = window() {
+        on(window.unchecked_ref::<EventTarget>(), event_name, handler);
+    }
+}
+
+fn schedule(delay_ms: i32, handler: impl FnOnce() + 'static) {
+    if let Some(window) = window() {
+        let callback = Closure::once_into_js(handler);
+        let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+            callback.unchecked_ref(),
+            delay_ms,
+        );
+    }
+}
+
+fn set_class(element: &Element, class_name: &str, enabled: bool) {
+    let _ = element.class_list().toggle_with_force(class_name, enabled);
+}
+
+fn set_style_prop(element: &Element, prop: &str, value: &str) {
+    if let Ok(html) = element.clone().dyn_into::<HtmlElement>() {
+        let _ = html.style().set_property(prop, value);
+    }
+}
+
+fn remove_style_prop(element: &Element, prop: &str) {
+    if let Ok(html) = element.clone().dyn_into::<HtmlElement>() {
+        let _ = html.style().remove_property(prop);
+    }
+}
+
+/* ─────────────────────────────── haptics ────────────────────────────────── */
+
+fn invoke_tauri(cmd: &str, args: &JsValue) -> bool {
+    let Some(win) = window() else {
+        return false;
+    };
+    let Ok(internals) = js_sys::Reflect::get(win.as_ref(), &JsValue::from_str("__TAURI_INTERNALS__"))
+    else {
+        return false;
+    };
+    if internals.is_undefined() || internals.is_null() {
+        return false;
+    }
+    let Ok(invoke_val) = js_sys::Reflect::get(&internals, &JsValue::from_str("invoke")) else {
+        return false;
+    };
+    let Ok(invoke_fn) = invoke_val.dyn_into::<js_sys::Function>() else {
+        return false;
+    };
+    if let Ok(ret) = invoke_fn.call2(&internals, &JsValue::from_str(cmd), args) {
+        if let Ok(promise) = ret.dyn_into::<js_sys::Promise>() {
+            NOOP_FN.with(|noop| {
+                let _ = promise.catch(noop);
+            });
+        }
+        return true;
+    }
+    false
+}
+
+fn fallback_vibrate(ms: f64) {
+    let Some(win) = window() else {
+        return;
+    };
+    let navigator = win.navigator();
+    if let Ok(ua) = js_sys::Reflect::get(navigator.as_ref(), &JsValue::from_str("userActivation")) {
+        if let Ok(active) = js_sys::Reflect::get(&ua, &JsValue::from_str("hasBeenActive")) {
+            if active.as_bool() == Some(false) {
+                return;
+            }
+        }
+    }
+    let Ok(vibrate) = js_sys::Reflect::get(navigator.as_ref(), &JsValue::from_str("vibrate"))
+    else {
+        return;
+    };
+    if let Ok(func) = vibrate.dyn_into::<js_sys::Function>() {
+        let _ = func.call1(navigator.as_ref(), &JsValue::from_f64(ms));
+    }
+}
+
+fn haptic_impact(style: &str) {
+    let payload = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(
+        &payload,
+        &JsValue::from_str("style"),
+        &JsValue::from_str(style),
+    );
+    if !invoke_tauri("plugin:haptics|impact_feedback", payload.as_ref()) {
+        let duration = match style {
+            "medium" | "heavy" => 12.0,
+            _ => 6.0,
+        };
+        fallback_vibrate(duration);
+    }
+}
+
+fn haptic_selection() {
+    let payload = js_sys::Object::new();
+    if !invoke_tauri("plugin:haptics|selection_feedback", payload.as_ref()) {
+        fallback_vibrate(5.0);
+    }
+}
+
+/* ─────────────────────────────── splash ─────────────────────────────────── */
+
+fn query_param_present(name: &str) -> bool {
+    let Some(win) = window() else {
+        return false;
+    };
+    let Ok(search) = win.location().search() else {
+        return false;
+    };
+    if let Ok(params) = UrlSearchParams::new_with_str(&search) {
+        return params.has(name);
+    }
+    false
+}
+
+fn init_splash() {
+    let Some(splash) = query("#pece-splash") else {
+        if let Some(body) = document().body() {
+            set_class(body.as_ref(), "is-splashing", false);
+        }
+        return;
+    };
+
+    if query_param_present("nosplash") {
+        let _ = splash.set_attribute("hidden", "");
+        if let Some(body) = document().body() {
+            set_class(body.as_ref(), "is-splashing", false);
+        }
+        return;
+    }
+
+    if query_param_present("splash") {
+        return;
+    }
+
+    let boot_ts = window()
+        .and_then(|w| js_sys::Reflect::get(w.as_ref(), &JsValue::from_str("__PECE_BOOT_TS")).ok())
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let elapsed = (now_ms() - boot_ts).max(0.0);
+    let delay = (1450.0 - elapsed).clamp(320.0, 1450.0) as i32;
+
+    schedule(delay, move || {
+        set_class(&splash, "is-exiting", true);
+        if let Some(body) = document().body() {
+            let body_el: &Element = body.as_ref();
+            set_class(body_el, "is-splashing", false);
+            set_class(body_el, "is-splash-entering", true);
+        }
+        schedule(480, move || {
+            let _ = splash.set_attribute("hidden", "");
+            if let Some(body) = document().body() {
+                set_class(body.as_ref(), "is-splash-entering", false);
+            }
+        });
+    });
+}
+
+fn clock_now() -> String {
+    let date = js_sys::Date::new_0();
+    format!("{:02}:{:02}", date.get_hours(), date.get_minutes())
+}
+
+fn is_ai_screen() -> bool {
+    CURRENT_SCREEN.with(|cur| cur.borrow().as_str() == "ai")
+}
+
+/* ─────────────────────────────── toast ──────────────────────────────────── */
+
+fn toast(message: &str) {
+    let Some(element) = query("#toast") else {
+        return;
+    };
+    let generation = TOAST_GENERATION.with(|generation| {
+        let next = generation.get().wrapping_add(1);
+        generation.set(next);
+        next
+    });
+
+    element.set_text_content(Some(message));
+    set_class(&element, "is-visible", true);
+
+    let element = element.clone();
+    schedule(2200, move || {
+        let still_current = TOAST_GENERATION.with(|current| current.get() == generation);
+        if still_current {
+            set_class(&element, "is-visible", false);
+        }
+    });
+}
+
+/* ─────────────────────── 100% Opaque iOS Push/Pop Slide ─────────────────── */
+
+fn screen_index(screen: &str) -> i32 {
+    match screen {
+        "wallet" => 0,
+        "activity" => 1,
+        "profile" => 2,
+        "ai" => 3,
+        _ => 0,
+    }
+}
+
+fn clear_transition_classes(section: &Element) {
+    for cls in [
+        "is-push-enter",
+        "is-push-exit",
+        "is-sliding",
+        "is-pop-enter",
+        "is-pop-exit",
+        "is-under-slide",
+    ] {
+        set_class(section, cls, false);
+    }
+}
+
+fn close_popovers() {
+    if let Some(menu) = query("#filter-menu") {
+        set_class(&menu, "is-open", false);
+    }
+    if let Some(button) = query("#filter-button") {
+        let _ = button.set_attribute("aria-expanded", "false");
+    }
+}
+
+fn apply_active_screen_immediately(screen: &str) {
+    if let Some(body) = document().body() {
+        let _ = body.set_attribute("data-screen", screen);
+    }
+    for section in query_all(".screen") {
+        clear_transition_classes(&section);
+        let is_active = data(&section, "screen").as_deref() == Some(screen);
+        set_class(&section, "is-active", is_active);
+        let _ = section.set_attribute("aria-hidden", if is_active { "false" } else { "true" });
+    }
+    update_tab_attributes(screen);
+    sync_companion_button(screen);
+}
+
+fn update_tab_attributes(screen: &str) {
+    for tab in query_all("[data-tab]") {
+        let is_active = data(&tab, "tab").as_deref() == Some(screen);
+        set_class(&tab, "is-active", is_active);
+        if is_active {
+            let _ = tab.set_attribute("aria-current", "page");
+        } else {
+            let _ = tab.remove_attribute("aria-current");
+        }
+    }
+}
+
+fn set_screen(screen: &str) {
+    let prev = CURRENT_SCREEN.with(|cur| cur.borrow().clone());
+    if prev == screen {
+        update_tab_attributes(screen);
+        close_popovers();
+        return;
+    }
+
+    let push_forward = screen_index(screen) > screen_index(&prev);
+    let generation = SCREEN_GENERATION.with(|g| {
+        let next = g.get().wrapping_add(1);
+        g.set(next);
+        next
+    });
+
+    CURRENT_SCREEN.with(|cur| *cur.borrow_mut() = screen.to_string());
+
+    if let Some(body) = document().body() {
+        let _ = body.set_attribute("data-screen", screen);
+    }
+
+    let mut incoming: Option<Element> = None;
+    let mut outgoing: Option<Element> = None;
+
+    for section in query_all(".screen") {
+        clear_transition_classes(&section);
+        match data(&section, "screen").as_deref() {
+            Some(s) if s == screen => incoming = Some(section),
+            Some(s) if s == prev => outgoing = Some(section),
+            _ => {
+                set_class(&section, "is-active", false);
+                let _ = section.set_attribute("aria-hidden", "true");
+            }
+        }
+    }
+
+    if push_forward {
+        // Incoming slides 100% -> 0 on top; outgoing parallaxes 0 -> -24% with dim scrim
+        if let Some(in_el) = incoming.as_ref() {
+            set_class(in_el, "is-active", false);
+            set_class(in_el, "is-push-enter", true);
+            let _ = in_el.get_bounding_client_rect();
+            set_class(in_el, "is-push-enter", false);
+            set_class(in_el, "is-active", true);
+            set_class(in_el, "is-sliding", true);
+            let _ = in_el.set_attribute("aria-hidden", "false");
+        }
+        if let Some(out_el) = outgoing.as_ref() {
+            set_class(out_el, "is-active", false);
+            set_class(out_el, "is-push-exit", true);
+            let _ = out_el.set_attribute("aria-hidden", "true");
+        }
+    } else {
+        // Pop backward: outgoing slides 0 -> 100% on top; incoming slides -24% -> 0 underneath
+        if let Some(in_el) = incoming.as_ref() {
+            set_class(in_el, "is-active", false);
+            set_class(in_el, "is-pop-enter", true);
+            let _ = in_el.get_bounding_client_rect();
+            set_class(in_el, "is-pop-enter", false);
+            set_class(in_el, "is-active", true);
+            set_class(in_el, "is-under-slide", true);
+            let _ = in_el.set_attribute("aria-hidden", "false");
+        }
+        if let Some(out_el) = outgoing.as_ref() {
+            set_class(out_el, "is-active", false);
+            set_class(out_el, "is-pop-exit", true);
+            let _ = out_el.set_attribute("aria-hidden", "true");
+        }
+    }
+
+    schedule(300, move || {
+        let still_current = SCREEN_GENERATION.with(|g| g.get() == generation);
+        if still_current {
+            for section in query_all(".screen") {
+                clear_transition_classes(&section);
+            }
+        }
+    });
+
+    update_tab_attributes(screen);
+    sync_companion_button(screen);
+    close_popovers();
+    if screen != "activity" {
+        close_search();
+    }
+
+    if let Some(window) = window() {
+        if let Ok(location) = window.location().hash() {
+            if location.trim_start_matches('#') != screen {
+                if let Ok(history) = window.history() {
+                    let _ = history.replace_state_with_url(
+                        &JsValue::NULL,
+                        "",
+                        Some(&format!("#{screen}")),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn wire_navigation() {
+    for element in query_all("[data-nav]") {
+        let Some(screen) = data(&element, "nav") else {
+            continue;
+        };
+        let is_ai_chip = element.class_list().contains("ai-chip");
+
+        on_element(&element, "click", move |_| {
+            haptic_impact("light");
+            let already_ai = is_ai_screen();
+            set_screen(&screen);
+
+            if screen == "ai" && (is_ai_chip || already_ai) {
+                schedule(60, focus_ai);
+            }
+        });
+    }
+}
+
+fn wire_hash_changes() {
+    on_window("hashchange", |_| {
+        let requested = window()
+            .and_then(|window| window.location().hash().ok())
+            .unwrap_or_default();
+        let screen = requested.trim_start_matches('#').to_string();
+        if matches!(screen.as_str(), "wallet" | "ai" | "activity") {
+            set_screen(&screen);
+        }
+    });
+}
+
+/* ───────────────── Pinned-Header Collapsible Sheet Physics ──────────────── */
+
+fn sheet_state_for(name: &str) -> Rc<RefCell<SheetState>> {
+    if name == "activity" {
+        ACTIVITY_SHEET.with(Rc::clone)
+    } else {
+        WALLET_SHEET.with(Rc::clone)
+    }
+}
+
+fn screen_element(name: &str) -> Option<Element> {
+    query(&format!(".screen[data-screen=\"{name}\"]"))
+}
+
+fn collapse_element(name: &str) -> Option<Element> {
+    query(&format!("#{name}-collapse"))
+}
+
+fn measure_hero_height(name: &str) -> f64 {
+    if let Some(hero) = query(&format!("#{name}-hero")) {
+        let h = hero.scroll_height() as f64;
+        if h > 100.0 {
+            return h;
+        }
+    }
+    if name == "wallet" {
+        336.0
+    } else {
+        456.0
+    }
+}
+
+fn render_sheet_pose(name: &str, p: f64, overscroll: f64, full_h: f64, dragging: bool, overscrolling: bool) {
+    let Some(screen_el) = screen_element(name) else {
+        return;
+    };
+    let Some(collapse_el) = collapse_element(name) else {
+        return;
+    };
+
+    let p = p.clamp(0.0, 1.0);
+    let overscroll = overscroll.clamp(0.0, 72.0);
+    let expanded = p <= 0.01;
+
+    set_class(&screen_el, "is-dragging", dragging);
+    set_class(&screen_el, "is-overscrolling", !dragging && overscrolling);
+    set_class(&screen_el, "is-expanded", !dragging && expanded);
+
+    let target_h = (p * full_h + overscroll).max(0.0);
+    let hero_opacity = ((p - 0.15) / 0.85).clamp(0.0, 1.0);
+    let hero_scale = if overscroll > 0.0 {
+        1.0 + overscroll / 1400.0
+    } else {
+        0.94 + 0.06 * p
+    };
+    let hero_dy = if overscroll > 0.0 {
+        overscroll * 0.35
+    } else {
+        (1.0 - p) * -18.0
+    };
+
+    let leak_opacity = (overscroll / 56.0).clamp(0.0, 0.92);
+    let leak_y = -35.0 + overscroll * 0.55;
+    let leak_sy = 1.0 + overscroll / 180.0;
+
+    set_style_prop(&collapse_el, "height", &format!("{target_h:.2}px"));
+    set_style_prop(&screen_el, "--hero-opacity", &format!("{hero_opacity:.3}"));
+    set_style_prop(&screen_el, "--hero-dy", &format!("{hero_dy:.2}px"));
+    set_style_prop(&screen_el, "--hero-scale", &format!("{hero_scale:.4}"));
+    set_style_prop(&screen_el, "--leak-opacity", &format!("{leak_opacity:.3}"));
+    set_style_prop(&screen_el, "--leak-y", &format!("{leak_y:.2}px"));
+    set_style_prop(&screen_el, "--leak-sy", &format!("{leak_sy:.4}"));
+}
+
+#[wasm_bindgen]
+pub fn debug_sheet_pose(screen: &str, p: f64, overscroll: f64) {
+    let name: &'static str = if screen == "activity" { "activity" } else { "wallet" };
+    let full_h = measure_hero_height(name);
+    {
+        let state_rc = sheet_state_for(name);
+        let mut st = state_rc.borrow_mut();
+        st.gen = st.gen.wrapping_add(1);
+        st.dragging = false;
+        st.full_h = full_h;
+        st.p = p.clamp(0.0, 1.0);
+        st.overscroll = overscroll.clamp(0.0, 72.0);
+    }
+    render_sheet_pose(name, p, overscroll, full_h, true, false);
+    if let Some(screen_el) = screen_element(name) {
+        sync_companion_button(&CURRENT_SCREEN.with(|c| c.borrow().clone()));
+        let _ = screen_el.get_bounding_client_rect();
+    }
+}
+
+fn sync_companion_button(active_screen: &str) {
+    let Some(companion) = query("#dock-companion") else {
+        return;
+    };
+    let expanded = match active_screen {
+        "wallet" => WALLET_SHEET.with(|s| s.borrow().p < 0.5),
+        "activity" => ACTIVITY_SHEET.with(|s| s.borrow().p < 0.5),
+        _ => false,
+    };
+    let _ = companion.set_attribute("aria-expanded", if expanded { "true" } else { "false" });
+    let _ = companion.set_attribute(
+        "aria-label",
+        if expanded {
+            "Collapse transactions"
+        } else {
+            "Expand transactions"
+        },
+    );
+}
+
+fn snap_sheet(name: &'static str, expanded: bool, with_haptic: bool, from_overscroll: bool) {
+    let Some(screen_el) = screen_element(name) else {
+        return;
+    };
+    let Some(collapse_el) = collapse_element(name) else {
+        return;
+    };
+
+    let full_h = measure_hero_height(name);
+    let state_rc = sheet_state_for(name);
+    let target_p = if expanded { 0.0 } else { 1.0 };
+
+    let (cur_p, cur_over, changed, op_gen) = {
+        let mut st = state_rc.borrow_mut();
+        let prev_expanded = st.p < 0.5;
+        let cp = st.p;
+        let co = st.overscroll;
+        st.p = target_p;
+        st.overscroll = 0.0;
+        st.dragging = false;
+        st.source = DragSource::None;
+        st.full_h = full_h;
+        st.gen = st.gen.wrapping_add(1);
+        (cp, co, prev_expanded != expanded, st.gen)
+    };
+
+    // Lock current visual state without transition, force reflow, then animate cleanly to target
+    render_sheet_pose(name, cur_p, cur_over, full_h, true, false);
+    let _ = collapse_el.get_bounding_client_rect();
+
+    render_sheet_pose(name, target_p, 0.0, full_h, false, from_overscroll);
+
+    if expanded {
+        // Keep height: 0px
+    } else {
+        if let Ok(Some(scroller)) = screen_el.query_selector(".tx-scroll") {
+            scroller.set_scroll_top(0);
+        }
+        let name_owned = name;
+        let screen_done = screen_el.clone();
+        let collapse_done = collapse_el.clone();
+        let wait_ms = if from_overscroll { 430 } else { 340 };
+        schedule(wait_ms, move || {
+            let state_rc = sheet_state_for(name_owned);
+            let st = state_rc.borrow();
+            if st.gen == op_gen && st.p >= 0.99 && st.overscroll == 0.0 && !st.dragging {
+                set_class(&screen_done, "is-overscrolling", false);
+                remove_style_prop(&collapse_done, "height");
+                remove_style_prop(&screen_done, "--hero-opacity");
+                remove_style_prop(&screen_done, "--hero-dy");
+                remove_style_prop(&screen_done, "--hero-scale");
+                remove_style_prop(&screen_done, "--leak-opacity");
+                remove_style_prop(&screen_done, "--leak-y");
+                remove_style_prop(&screen_done, "--leak-sy");
+            }
+        });
+    }
+
+    if with_haptic {
+        if from_overscroll {
+            haptic_impact("light");
+        } else if changed {
+            haptic_impact("medium");
+        }
+    }
+    let active = CURRENT_SCREEN.with(|c| c.borrow().clone());
+    if active == name {
+        sync_companion_button(&active);
+    }
+}
+
+fn wire_companion_toggle() {
+    let Some(companion) = query("#dock-companion") else {
+        return;
+    };
+    on_element(&companion, "click", |event| {
+        event.stop_propagation();
+        let active = CURRENT_SCREEN.with(|c| c.borrow().clone());
+        match active.as_str() {
+            "wallet" => {
+                let is_expanded = sheet_state_for("wallet").borrow().p < 0.5;
+                snap_sheet("wallet", !is_expanded, true, false);
+            }
+            "activity" => {
+                let is_expanded = sheet_state_for("activity").borrow().p < 0.5;
+                snap_sheet("activity", !is_expanded, true, false);
+            }
+            _ => {
+                haptic_impact("light");
+                set_screen("wallet");
+            }
+        }
+    });
+}
+
+fn begin_sheet_drag(name: &'static str, client_y: f64, source: DragSource) {
+    let state_rc = sheet_state_for(name);
+    let full_h = measure_hero_height(name);
+    let cur_h = collapse_element(name)
+        .map(|el| el.get_bounding_client_rect().height())
+        .unwrap_or(full_h);
+
+    let (start_p, start_over) = if cur_h > full_h {
+        (1.0, (cur_h - full_h).min(72.0))
+    } else {
+        ((cur_h / full_h.max(1.0)).clamp(0.0, 1.0), 0.0)
+    };
+
+    {
+        let mut st = state_rc.borrow_mut();
+        st.gen = st.gen.wrapping_add(1);
+        st.dragging = true;
+        st.source = source;
+        st.start_y = client_y;
+        st.last_y = client_y;
+        st.last_t = now_ms();
+        st.velocity_y = 0.0;
+        st.full_h = full_h;
+        st.start_p = start_p;
+        st.start_overscroll = start_over;
+        st.p = start_p;
+        st.overscroll = start_over;
+        st.moved = false;
+    }
+    render_sheet_pose(name, start_p, start_over, full_h, true, false);
+}
+
+fn move_sheet_drag(name: &'static str, client_y: f64) {
+    let state_rc = sheet_state_for(name);
+    let (p, over, full_h) = {
+        let mut st = state_rc.borrow_mut();
+        if !st.dragging {
+            return;
+        }
+        let dy = client_y - st.start_y;
+        if dy.abs() > 6.0 {
+            st.moved = true;
+        }
+        let now = now_ms();
+        let dt = (now - st.last_t).max(1.0);
+        st.velocity_y = (client_y - st.last_y) / dt;
+        st.last_y = client_y;
+        st.last_t = now;
+
+        // Unified linear curve: raw_px in [0, full_h] maps to p in [0, 1],
+        // raw_px > full_h maps smoothly into elastic overscroll in [0, 72px].
+        let start_px = st.start_p * st.full_h + (st.start_overscroll / 0.38);
+        let raw_px = start_px + dy;
+
+        if raw_px <= st.full_h {
+            st.p = (raw_px / st.full_h.max(1.0)).clamp(0.0, 1.0);
+            st.overscroll = 0.0;
+        } else {
+            st.p = 1.0;
+            let extra = raw_px - st.full_h;
+            st.overscroll = (extra * 0.38).min(72.0);
+        }
+        (st.p, st.overscroll, st.full_h)
+    };
+    render_sheet_pose(name, p, over, full_h, true, false);
+}
+
+fn end_sheet_drag(name: &'static str) {
+    let state_rc = sheet_state_for(name);
+    let (was_dragging, moved, source, cur_p, cur_over, vel_y) = {
+        let st = state_rc.borrow();
+        (
+            st.dragging,
+            st.moved,
+            st.source,
+            st.p,
+            st.overscroll,
+            st.velocity_y,
+        )
+    };
+
+    if !was_dragging {
+        return;
+    }
+
+    if !moved && source == DragSource::HandleOrBar {
+        let was_expanded = cur_p < 0.5;
+        snap_sheet(name, !was_expanded, true, false);
+        return;
+    }
+
+    if !moved {
+        snap_sheet(name, cur_p < 0.5, false, false);
+        return;
+    }
+
+    if cur_over > 0.0 {
+        snap_sheet(name, false, true, true);
+        return;
+    }
+
+    let next_expanded = if vel_y < -0.28 {
+        true
+    } else if vel_y > 0.28 {
+        false
+    } else {
+        cur_p < 0.55
+    };
+    snap_sheet(name, next_expanded, true, false);
+}
+
+fn is_sheet_interactive_target(target: &Element) -> bool {
+    target
+        .closest(".grab-handle-hit, button, a, input, .filter-menu, .activity-search")
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+fn wire_sheets() {
+    for name in ["wallet", "activity"] {
+        let Some(screen_el) = screen_element(name) else {
+            continue;
+        };
+
+        if let Ok(Some(sheet_el)) = screen_el.query_selector(".sheet") {
+            on_with_options(sheet_el.unchecked_ref(), "touchstart", true, move |event| {
+                let Ok(touch_ev) = event.dyn_into::<TouchEvent>() else {
+                    return;
+                };
+                if touch_ev.touches().length() != 1 {
+                    return;
+                }
+                let Some(target) = touch_ev
+                    .target()
+                    .and_then(|t| t.dyn_into::<Element>().ok())
+                else {
+                    return;
+                };
+                if is_sheet_interactive_target(&target) {
+                    return;
+                }
+                let Some(t) = touch_ev.touches().item(0) else {
+                    return;
+                };
+                let state_rc = sheet_state_for(name);
+                let mut st = state_rc.borrow_mut();
+                if st.dragging {
+                    return;
+                }
+                st.start_y = t.client_y() as f64;
+                st.last_y = st.start_y;
+                st.last_t = now_ms();
+                st.velocity_y = 0.0;
+                st.moved = false;
+                st.source = DragSource::SheetSurface;
+            });
+
+            on_with_options(sheet_el.unchecked_ref(), "touchmove", false, move |event| {
+                let Ok(touch_ev) = event.dyn_into::<TouchEvent>() else {
+                    return;
+                };
+                let Some(t) = touch_ev.touches().item(0) else {
+                    return;
+                };
+                let cy = t.client_y() as f64;
+                let state_rc = sheet_state_for(name);
+                let (source, dragging, start_y) = {
+                    let st = state_rc.borrow();
+                    (st.source, st.dragging, st.start_y)
+                };
+                if source != DragSource::SheetSurface {
+                    return;
+                }
+                if !dragging {
+                    if (cy - start_y).abs() <= 6.0 {
+                        return;
+                    }
+                    begin_sheet_drag(name, start_y, DragSource::SheetSurface);
+                }
+                touch_ev.prevent_default();
+                move_sheet_drag(name, cy);
+            });
+
+            for ev_name in ["touchend", "touchcancel"] {
+                on_with_options(sheet_el.unchecked_ref(), ev_name, true, move |_| {
+                    let state_rc = sheet_state_for(name);
+                    let (dragging, source) = {
+                        let st = state_rc.borrow();
+                        (st.dragging, st.source)
+                    };
+                    if dragging && source == DragSource::SheetSurface {
+                        end_sheet_drag(name);
+                    } else if source == DragSource::SheetSurface {
+                        state_rc.borrow_mut().source = DragSource::None;
+                    }
+                });
+            }
+
+            on_element(&sheet_el, "pointerdown", move |event| {
+                let Ok(pe) = event.dyn_into::<PointerEvent>() else {
+                    return;
+                };
+                if pe.pointer_type() == "touch" || pe.button() != 0 {
+                    return;
+                }
+                let Some(target) = pe
+                    .target()
+                    .and_then(|t| t.dyn_into::<Element>().ok())
+                else {
+                    return;
+                };
+                if is_sheet_interactive_target(&target) {
+                    return;
+                }
+                begin_sheet_drag(name, pe.client_y() as f64, DragSource::SheetSurface);
+            });
+        }
+
+        if let Ok(Some(scroller)) = screen_el.query_selector(".tx-scroll") {
+            let scroller_for_ts = scroller.clone();
+            on_with_options(scroller.unchecked_ref(), "touchstart", true, move |event| {
+                let Ok(touch_ev) = event.dyn_into::<TouchEvent>() else {
+                    return;
+                };
+                if touch_ev.touches().length() != 1 {
+                    return;
+                }
+                let Some(t) = touch_ev.touches().item(0) else {
+                    return;
+                };
+                let state_rc = sheet_state_for(name);
+                let mut st = state_rc.borrow_mut();
+                if st.dragging {
+                    return;
+                }
+                st.start_y = t.client_y() as f64;
+                st.last_y = st.start_y;
+                st.last_t = now_ms();
+                st.velocity_y = 0.0;
+                st.moved = false;
+                st.source = DragSource::ScrollPull;
+                let _ = scroller_for_ts.scroll_top();
+            });
+
+            let scroller_for_tm = scroller.clone();
+            on_with_options(scroller.unchecked_ref(), "touchmove", false, move |event| {
+                let Ok(touch_ev) = event.dyn_into::<TouchEvent>() else {
+                    return;
+                };
+                let Some(t) = touch_ev.touches().item(0) else {
+                    return;
+                };
+                let cy = t.client_y() as f64;
+                let state_rc = sheet_state_for(name);
+
+                let (source, dragging, p, start_y) = {
+                    let st = state_rc.borrow();
+                    (st.source, st.dragging, st.p, st.start_y)
+                };
+                if source != DragSource::ScrollPull {
+                    return;
+                }
+
+                let dy = cy - start_y;
+                let at_top = scroller_for_tm.scroll_top() <= 1;
+
+                // Prevent native WebKit inner rubber-band bounce before drag threshold hits
+                if p > 0.5 || (at_top && dy > 0.0) {
+                    touch_ev.prevent_default();
+                }
+
+                let should_claim = if dragging {
+                    true
+                } else if p > 0.5 {
+                    dy.abs() > 6.0
+                } else {
+                    at_top && dy > 6.0
+                };
+
+                if should_claim {
+                    if !dragging {
+                        let anchor_y = if dy.abs() <= 16.0 { start_y } else { cy };
+                        begin_sheet_drag(name, anchor_y, DragSource::ScrollPull);
+                    }
+                    touch_ev.prevent_default();
+                    move_sheet_drag(name, cy);
+                }
+            });
+
+            on_with_options(scroller.unchecked_ref(), "touchend", true, move |_| {
+                let state_rc = sheet_state_for(name);
+                let (dragging, source) = {
+                    let st = state_rc.borrow();
+                    (st.dragging, st.source)
+                };
+                if dragging && source == DragSource::ScrollPull {
+                    end_sheet_drag(name);
+                } else if source == DragSource::ScrollPull {
+                    state_rc.borrow_mut().source = DragSource::None;
+                }
+            });
+
+            on_with_options(scroller.unchecked_ref(), "touchcancel", true, move |_| {
+                let state_rc = sheet_state_for(name);
+                let (dragging, source) = {
+                    let st = state_rc.borrow();
+                    (st.dragging, st.source)
+                };
+                if dragging && source == DragSource::ScrollPull {
+                    end_sheet_drag(name);
+                } else if source == DragSource::ScrollPull {
+                    state_rc.borrow_mut().source = DragSource::None;
+                }
+            });
+
+            let scroller_for_pd = scroller.clone();
+            on_element(&scroller, "pointerdown", move |event| {
+                let Ok(pe) = event.dyn_into::<PointerEvent>() else {
+                    return;
+                };
+                if pe.pointer_type() == "touch" || pe.button() != 0 {
+                    return;
+                }
+                let state_rc = sheet_state_for(name);
+                let is_open_hero = state_rc.borrow().p > 0.5;
+                if is_open_hero || scroller_for_pd.scroll_top() <= 1 {
+                    begin_sheet_drag(name, pe.client_y() as f64, DragSource::ScrollPull);
+                }
+            });
+        }
+
+        for sel in [".grab-handle-hit", ".tray-drag-bar"] {
+            if let Ok(Some(handle)) = screen_el.query_selector(sel) {
+                let is_grab = sel == ".grab-handle-hit";
+                on_element(&handle, "pointerdown", move |event| {
+                    let Some(target) = event
+                        .target()
+                        .and_then(|t| t.dyn_into::<Element>().ok())
+                    else {
+                        return;
+                    };
+                    if !is_grab && target.closest("button").ok().flatten().is_some() {
+                        return;
+                    }
+                    let Ok(pe) = event.dyn_into::<PointerEvent>() else {
+                        return;
+                    };
+                    if pe.button() != 0 && pe.pointer_type() == "mouse" {
+                        return;
+                    }
+                    begin_sheet_drag(name, pe.client_y() as f64, DragSource::HandleOrBar);
+                });
+            }
+        }
+    }
+
+    on(
+        document().unchecked_ref::<EventTarget>(),
+        "pointermove",
+        |event| {
+            let Ok(pe) = event.dyn_into::<PointerEvent>() else {
+                return;
+            };
+            for name in ["wallet", "activity"] {
+                let state_rc = sheet_state_for(name);
+                let active_ptr = {
+                    let st = state_rc.borrow();
+                    st.dragging
+                        && (st.source == DragSource::HandleOrBar || pe.pointer_type() != "touch")
+                };
+                if active_ptr {
+                    move_sheet_drag(name, pe.client_y() as f64);
+                }
+            }
+        },
+    );
+
+    for ev_name in ["pointerup", "pointercancel"] {
+        on(
+            document().unchecked_ref::<EventTarget>(),
+            ev_name,
+            |event| {
+                let pointer_type = event
+                    .dyn_into::<PointerEvent>()
+                    .map(|pe| pe.pointer_type())
+                    .unwrap_or_default();
+                for name in ["wallet", "activity"] {
+                    let state_rc = sheet_state_for(name);
+                    let active_ptr = {
+                        let st = state_rc.borrow();
+                        st.dragging
+                            && (st.source == DragSource::HandleOrBar || pointer_type != "touch")
+                    };
+                    if active_ptr {
+                        end_sheet_drag(name);
+                    }
+                }
+            },
+        );
+    }
+}
+
+/* ─────────────────────────────── wallet ────────────────────────────────── */
+
+fn wire_wallet_actions() {
+    for element in query_all("[data-action]") {
+        let Some(action) = data(&element, "action") else {
+            continue;
+        };
+
+        on_element(&element, "click", move |_| match action.as_str() {
+            "card-mastercard" => {
+                haptic_selection();
+                for tile in query_all(".card-tile") {
+                    set_class(&tile, "is-selected", false);
+                }
+                if let Some(tile) = query("[data-action=\"card-mastercard\"]") {
+                    set_class(&tile, "is-selected", true);
+                }
+                toast("Mastercard ···· 4320 selected.");
+            }
+            "notifications" => {
+                haptic_impact("light");
+                if let Some(dot) = query(".unread-dot") {
+                    let was_read = dot.class_list().contains("is-read");
+                    let now_read = !was_read;
+                    set_class(&dot, "is-read", now_read);
+                    if let Some(button) = query(".notification-button") {
+                        let _ = button.set_attribute(
+                            "aria-label",
+                            if now_read {
+                                "Notifications"
+                            } else {
+                                "Notifications, 1 unread"
+                            },
+                        );
+                    }
+                    toast(if now_read {
+                        "You're all caught up."
+                    } else {
+                        "1 unread notification."
+                    });
+                }
+            }
+            "profile" => {
+                haptic_impact("light");
+                toast("Profile and security live here.");
+            }
+            "transfer" => {
+                haptic_impact("light");
+                toast("Choose a recipient in the next step.");
+            }
+            "add-money" => {
+                haptic_impact("light");
+                toast("Select a card to add money.");
+            }
+            "add-account" => {
+                haptic_impact("light");
+                toast("Connect a new account.");
+            }
+            "card-add" => {
+                haptic_impact("light");
+                toast("Add a new payment card.");
+            }
+            "composer-attach" => {
+                haptic_impact("light");
+                toast("Attach a receipt or screenshot.");
+            }
+            "focus-ai" => {
+                haptic_impact("light");
+                if !is_ai_screen() {
+                    set_screen("ai");
+                }
+                schedule(70, focus_ai);
+            }
+            "close-search" => {
+                haptic_impact("light");
+                close_search();
+            }
+            "today-transactions" => {
+                haptic_selection();
+                select_filter("all");
+                toast("Showing all three transactions.");
+            }
+            "yesterday-transactions" => {
+                haptic_impact("light");
+                snap_sheet("activity", true, true, false);
+            }
+            _ => haptic_impact("light"),
+        });
+    }
+}
+
+/* ───────────────────────────────── AI ──────────────────────────────────── */
+
+fn wire_ai() {
+    let Some(form) = query("#composer") else {
+        return;
+    };
+    let Some(input_element) = query("#composer-input") else {
+        return;
+    };
+    let Ok(input) = input_element.clone().dyn_into::<HtmlInputElement>() else {
+        return;
+    };
+    let input_for_reset = input.clone();
+    let input_for_enter = input.clone();
+
+    let card = query("#chat-card");
+    let reply = query("#chat-reply");
+    let thinking = query("#thinking-copy");
+    let screen = query(".screen--ai");
+
+    on_element(&form, "submit", move |event| {
+        event.prevent_default();
+
+        let question_text = input_for_enter.value().trim().to_string();
+        if question_text.is_empty() {
+            let _ = input_for_enter.focus();
+            toast("Type a question for Pece.");
+            return;
+        }
+
+        haptic_impact("light");
+        input_for_reset.set_value("");
+        set_text("#chat-question", &question_text);
+        set_text("#chat-time", &clock_now());
+
+        if let Some(reply) = &reply {
+            reply.set_text_content(Some(""));
+        }
+        if let Some(card) = &card {
+            set_class(card, "has-reply", false);
+        }
+        if let Some(thinking) = &thinking {
+            thinking.set_text_content(Some("Thinking..."));
+        }
+        if let Some(screen) = &screen {
+            set_class(screen, "is-answering", true);
+        }
+
+        let _ = input_for_enter.focus();
+
+        let card = card.clone();
+        let reply = reply.clone();
+        let thinking = thinking.clone();
+        let screen = screen.clone();
+
+        schedule(1250, move || {
+            if let Some(reply) = reply {
+                reply.set_text_content(Some(
+                    "You're on YouTube (₹149), Spotify (₹119) and Figma (₹1,250). Annual Spotify saves ₹1,999/yr.",
+                ));
+            }
+            if let Some(card) = card {
+                set_class(&card, "has-reply", true);
+            }
+            if let Some(thinking) = thinking {
+                thinking.set_text_content(Some("Here's what I found."));
+            }
+            if let Some(screen) = screen {
+                set_class(&screen, "is-answering", false);
+            }
+        });
+    });
+
+    if let Some(input) = query("#composer-input") {
+        on_element(&input, "keydown", |event| {
+            if let Ok(key) = event.dyn_into::<KeyboardEvent>() {
+                if key.key() == "Escape" {
+                    if let Some(element) = query("#composer-input") {
+                        if let Ok(input) = element.dyn_into::<HtmlInputElement>() {
+                            let _ = input.blur();
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    for toggle in query_all(".mini-toggle") {
+        let handler_toggle = toggle.clone();
+        on_element(&toggle, "click", move |_| {
+            haptic_selection();
+            let enabled = handler_toggle
+                .get_attribute("aria-checked")
+                .as_deref()
+                == Some("true");
+            let next = !enabled;
+            let _ =
+                handler_toggle.set_attribute("aria-checked", if next { "true" } else { "false" });
+            set_class(&handler_toggle, "is-on", next);
+            if let Some(card) = handler_toggle.closest(".suggest-card").ok().flatten() {
+                set_class(&card, "is-accepted", next);
+            }
+        });
+    }
+}
+
+fn pulse_ai() {
+    if !is_ai_screen() {
+        return;
+    }
+    if let Some(screen) = query(".screen--ai") {
+        set_class(&screen, "is-answering", true);
+        schedule(1500, move || {
+            set_class(&screen, "is-answering", false);
+        });
+    }
+}
+
+fn focus_ai() {
+    if !is_ai_screen() {
+        set_screen("ai");
+    }
+    pulse_ai();
+    if let Some(input) = query("#composer-input") {
+        if let Ok(input) = input.dyn_into::<HtmlInputElement>() {
+            let _ = input.focus();
+        }
+    }
+}
+
+/* ─────────────────────────────── activity ──────────────────────────────── */
+
+fn selected_filter() -> String {
+    query_all(".filter-option")
+        .into_iter()
+        .find(|option| option.get_attribute("aria-selected").as_deref() == Some("true"))
+        .and_then(|option| data(&option, "filter"))
+        .unwrap_or_else(|| "all".to_string())
+}
+
+fn refresh_activity_filter() {
+    let filter = selected_filter();
+    let search = query("#activity-search-input")
+        .and_then(|element| element.dyn_into::<HtmlInputElement>().ok())
+        .map(|input| input.value().trim().to_lowercase())
+        .unwrap_or_default();
+
+    let mut visible = 0usize;
+    for item in query_all(".activity-item") {
+        let category = data(&item, "category").unwrap_or_else(|| "expense".into());
+        let haystack = format!(
+            "{} {}",
+            data(&item, "search").unwrap_or_default(),
+            item.text_content().unwrap_or_default().to_lowercase()
+        )
+        .to_lowercase();
+
+        let category_matches = match filter.as_str() {
+            "income" => category == "income",
+            "expense" => category == "expense",
+            _ => category != "income",
+        };
+        let query_matches = search.is_empty() || haystack.contains(&search);
+        let show = category_matches && query_matches;
+
+        set_class(&item, "is-filtered-out", !show);
+        if show {
+            visible += 1;
+        }
+    }
+
+    for tray_item in query_all(".tray-filter-item") {
+        let category = data(&tray_item, "category").unwrap_or_else(|| "expense".into());
+        let haystack = format!(
+            "{} {}",
+            data(&tray_item, "search").unwrap_or_default(),
+            tray_item.text_content().unwrap_or_default().to_lowercase()
+        )
+        .to_lowercase();
+        let category_matches = match filter.as_str() {
+            "income" => category == "income",
+            "expense" => category == "expense",
+            _ => true,
+        };
+        let query_matches = search.is_empty() || haystack.contains(&search);
+        set_class(&tray_item, "is-filtered-out", !(category_matches && query_matches));
+    }
+
+    if let Some(count) = query("#today-count") {
+        let label = if visible == 1 {
+            "1 transaction".to_string()
+        } else {
+            format!("{visible} transactions")
+        };
+        count.set_text_content(Some(&label));
+    }
+}
+
+fn close_filter_menu() {
+    if let Some(menu) = query("#filter-menu") {
+        set_class(&menu, "is-open", false);
+    }
+    if let Some(button) = query("#filter-button") {
+        let _ = button.set_attribute("aria-expanded", "false");
+    }
+}
+
+fn select_filter(filter: &str) {
+    for option in query_all(".filter-option") {
+        let selected = data(&option, "filter").as_deref() == Some(filter);
+        let _ = option.set_attribute("aria-selected", if selected { "true" } else { "false" });
+        set_class(&option, "is-selected", selected);
+        if selected {
+            if let Some(label) = query("#filter-label") {
+                label.set_text_content(Some(&option.text_content().unwrap_or_default()));
+            }
+        }
+    }
+    close_filter_menu();
+    refresh_activity_filter();
+}
+
+fn wire_activity() {
+    let Some(button) = query("#filter-button") else {
+        return;
+    };
+    let Some(menu) = query("#filter-menu") else {
+        return;
+    };
+
+    let menu_for_toggle = menu.clone();
+    on_element(&button, "click", move |event| {
+        event.stop_propagation();
+        haptic_selection();
+        let open = !menu_for_toggle.class_list().contains("is-open");
+        close_popovers();
+        set_class(&menu_for_toggle, "is-open", open);
+        if let Some(button) = query("#filter-button") {
+            let _ = button.set_attribute("aria-expanded", if open { "true" } else { "false" });
+        }
+    });
+
+    for option in query_all(".filter-option") {
+        let handler_option = option.clone();
+        on_element(&option, "click", move |event| {
+            event.stop_propagation();
+            haptic_selection();
+            if let Some(filter) = data(&handler_option, "filter") {
+                select_filter(&filter);
+            }
+        });
+    }
+}
+
+/* ──────────────────────────────── search ───────────────────────────────── */
+
+fn close_search() {
+    let Some(screen) = query(".screen--activity") else {
+        return;
+    };
+    set_class(&screen, "is-searching", false);
+    if let Some(button) = query("#search-button") {
+        let _ = button.set_attribute("aria-expanded", "false");
+    }
+    if let Some(input) = query("#activity-search-input") {
+        if let Ok(input) = input.dyn_into::<HtmlInputElement>() {
+            input.set_value("");
+        }
+    }
+    refresh_activity_filter();
+}
+
+fn wire_search() {
+    let Some(button) = query("#search-button") else {
+        return;
+    };
+
+    on_element(&button, "click", move |event| {
+        event.stop_propagation();
+        haptic_impact("light");
+        let Some(screen) = query(".screen--activity") else {
+            return;
+        };
+        let open = !screen.class_list().contains("is-searching");
+        set_class(&screen, "is-searching", open);
+        if let Some(button) = query("#search-button") {
+            let _ = button.set_attribute("aria-expanded", if open { "true" } else { "false" });
+        }
+
+        if open {
+            close_filter_menu();
+            if let Some(input) = query("#activity-search-input") {
+                if let Ok(input) = input.dyn_into::<HtmlInputElement>() {
+                    let _ = input.focus();
+                }
+            }
+        } else {
+            close_search();
+        }
+    });
+
+    if let Some(input) = query("#activity-search-input") {
+        let input_for_escape = input.clone();
+        on_element(&input, "input", |_| {
+            refresh_activity_filter();
+        });
+        on_element(&input, "keydown", move |event| {
+            if let Ok(key) = event.dyn_into::<KeyboardEvent>() {
+                if key.key() == "Escape" {
+                    if let Ok(input) = input_for_escape.clone().dyn_into::<HtmlInputElement>() {
+                        let _ = input.blur();
+                    }
+                    close_search();
+                }
+            }
+        });
+    }
+}
+
+/* ─────────────────────────── press & dismissal ──────────────────────────── */
+
+fn wire_press_feedback() {
+    let document = document();
+    on(
+        document.unchecked_ref::<EventTarget>(),
+        "pointerdown",
+        |event| {
+            let Some(target) = event
+                .target()
+                .and_then(|target| target.dyn_into::<Element>().ok())
+            else {
+                return;
+            };
+            if let Ok(Some(element)) = target.closest(
+                ".pressable, .nav-item, .ai-chip, .dock-companion, .orb-button, .mini-toggle, .card-tile, .add-account, .filter-option",
+            ) {
+                set_class(&element, "is-pressed", true);
+            }
+        },
+    );
+
+    for event_name in ["pointerup", "pointercancel", "blur"] {
+        on(
+            document.unchecked_ref::<EventTarget>(),
+            event_name,
+            |_| {
+                for element in query_all(".is-pressed") {
+                    set_class(&element, "is-pressed", false);
+                }
+            },
+        );
+    }
+}
+
+fn wire_outside_dismissal() {
+    on(
+        document().unchecked_ref::<EventTarget>(),
+        "click",
+        |event| {
+            let Some(target) = event
+                .target()
+                .and_then(|target| target.dyn_into::<Element>().ok())
+            else {
+                return;
+            };
+
+            if target.closest("#filter-button, #filter-menu").ok().flatten().is_none() {
+                close_filter_menu();
+            }
+        },
+    );
+}
