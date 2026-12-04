@@ -55,6 +55,9 @@ web-sys = { version = "0.3.107", features = [
   "Performance",
 ] }
 
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.release]
 opt-level = "s"
 lto = true
