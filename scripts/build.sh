@@ -22,6 +22,11 @@ wasm-bindgen \
   --out-name kacx \
   target/wasm32-unknown-unknown/release/kacx_ui.wasm
 
+if command -v wasm-opt >/dev/null 2>&1; then
+  echo "▸ optimizing wasm with wasm-opt -Oz"
+  wasm-opt -Oz dist/wasm/kacx_bg.wasm -o dist/wasm/kacx_bg.wasm
+fi
+
 echo "▸ staging interface"
 cp index.html styles.css boot.js dist/
 cp -R assets dist/assets

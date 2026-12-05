@@ -26,7 +26,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self' tauri: asset: http://127.0.0.1:* http://localhost:*; script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline' tauri: asset: blob: http://127.0.0.1:* http://localhost:*; style-src 'self' 'unsafe-inline' tauri: asset: http://127.0.0.1:* http://localhost:*; img-src 'self' data: blob: tauri: asset: http://127.0.0.1:* http://localhost:*; connect-src 'self' ipc: http://ipc.localhost tauri: asset: blob: ws://127.0.0.1:* http://127.0.0.1:* http://localhost:*"
+      "csp": "default-src 'self' tauri: asset: http://127.0.0.1:* http://localhost:*; script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline' tauri: asset: blob: http://127.0.0.1:* http://localhost:*; style-src 'self' 'unsafe-inline' tauri: asset: http://127.0.0.1:* http://localhost:*; img-src 'self' data: blob: tauri: asset: http://127.0.0.1:* http://localhost:*; connect-src 'self' ipc: http://ipc.localhost tauri: asset: blob: ws://127.0.0.1:* http://127.0.0.1:* http://localhost:* https://generativelanguage.googleapis.com"
     }
   },
   "bundle": {

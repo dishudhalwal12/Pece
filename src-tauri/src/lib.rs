@@ -1,7 +1,100 @@
-//! Pece native shell.
+//! Pece native shell + SQLite core store.
 //!
-//! The entire interface is the Rust/WASM frontend in `../dist`. This shell is
-//! intentionally tiny so the same build runs on iOS, Android, macOS and Windows.
+//! Static semantic HTML + Rust/WASM frontend in `../dist` pairs with bundled
+//! SQLite persistence (`pece.db`) across iOS, Android, macOS, and Windows.
+
+mod core;
+
+use std::sync::Mutex;
+
+use core::db::Database;
+use pece_core::types::CopilotState;
+use tauri::Manager;
+
+struct AppDbState(Mutex<Database>);
+
+#[tauri::command]
+fn load_copilot_state(db: tauri::State<'_, AppDbState>) -> Result<CopilotState, String> {
+    let guard = db.0.lock().map_err(|_| "db lock poisoned".to_string())?;
+    guard.load_state().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_copilot_state(
+    state: CopilotState,
+    db: tauri::State<'_, AppDbState>,
+) -> Result<(), String> {
+    let mut guard = db.0.lock().map_err(|_| "db lock poisoned".to_string())?;
+    guard.save_state(&state).map_err(|e| e.to_string())
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StatementExtractResult {
+    extracted_text: String,
+    is_pdf: bool,
+}
+
+fn decode_base64_bytes(input: &str) -> Result<Vec<u8>, String> {
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if clean.len() % 4 != 0 {
+        return Err("Invalid base64 length".into());
+    }
+    let decode_char = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for chunk in clean.chunks_exact(4) {
+        let a = decode_char(chunk[0]).ok_or_else(|| "Invalid base64".to_string())?;
+        let b = decode_char(chunk[1]).ok_or_else(|| "Invalid base64".to_string())?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = decode_char(chunk[2]).ok_or_else(|| "Invalid base64".to_string())?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = decode_char(chunk[3]).ok_or_else(|| "Invalid base64".to_string())?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+fn import_statement_bytes(
+    filename: String,
+    bytes_base64: String,
+) -> Result<StatementExtractResult, String> {
+    let raw = decode_base64_bytes(&bytes_base64)?;
+    let lower = filename.trim().to_ascii_lowercase();
+    let is_pdf = lower.ends_with(".pdf") || raw.starts_with(b"%PDF");
+    let extracted_text = if is_pdf {
+        pdf_extract::extract_text_from_mem(&raw)
+            .map_err(|e| format!("Unable to extract PDF text locally: {e}"))?
+    } else {
+        String::from_utf8_lossy(&raw).into_owned()
+    };
+    Ok(StatementExtractResult {
+        extracted_text,
+        is_pdf,
+    })
+}
+
+#[tauri::command]
+fn reset_copilot_state(db: tauri::State<'_, AppDbState>) -> Result<CopilotState, String> {
+    let mut guard = db.0.lock().map_err(|_| "db lock poisoned".to_string())?;
+    guard.reset_to_seed().map_err(|e| e.to_string())
+}
 
 #[cfg(target_os = "ios")]
 static NATIVE_SPLASH_DISMISSED: std::sync::atomic::AtomicBool =
@@ -254,16 +347,31 @@ fn dismiss_native_splash(window: tauri::WebviewWindow) {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_haptics::init())
-        .invoke_handler(tauri::generate_handler![dismiss_native_splash])
+        .plugin(tauri_plugin_pece_native::init())
+        .invoke_handler(tauri::generate_handler![
+            dismiss_native_splash,
+            load_copilot_state,
+            save_copilot_state,
+            reset_copilot_state,
+            import_statement_bytes
+        ])
         .setup(|app| {
+            let db_path = app
+                .path()
+                .app_data_dir()
+                .unwrap_or_else(|_| std::env::temp_dir().join("pece"))
+                .join("pece.db");
+            let db = Database::open_at(&db_path)
+                .or_else(|_| Database::open_in_memory())
+                .expect("failed to initialize Pece SQLite store");
+            app.manage(AppDbState(Mutex::new(db)));
+
             #[cfg(target_os = "ios")]
             {
-                use tauri::Manager;
                 if let Some(window) = app.get_webview_window("main") {
                     configure_ios_webview(&window);
                 }
             }
-            let _ = app;
             Ok(())
         })
         .on_page_load(|webview, _| {

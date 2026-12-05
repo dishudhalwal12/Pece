@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-sync-bank-sms"
+description = "Enables the sync_bank_sms command without any pre-configured scope."
+commands.allow = ["sync_bank_sms"]
+
+[[permission]]
+identifier = "deny-sync-bank-sms"
+description = "Denies the sync_bank_sms command without any pre-configured scope."
+commands.deny = ["sync_bank_sms"]

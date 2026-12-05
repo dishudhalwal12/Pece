@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-launch-upi-intent"
+description = "Enables the launch_upi_intent command without any pre-configured scope."
+commands.allow = ["launch_upi_intent"]
+
+[[permission]]
+identifier = "deny-launch-upi-intent"
+description = "Denies the launch_upi_intent command without any pre-configured scope."
+commands.deny = ["launch_upi_intent"]

@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-native-platform-info"
+description = "Enables the native_platform_info command without any pre-configured scope."
+commands.allow = ["native_platform_info"]
+
+[[permission]]
+identifier = "deny-native-platform-info"
+description = "Denies the native_platform_info command without any pre-configured scope."
+commands.deny = ["native_platform_info"]

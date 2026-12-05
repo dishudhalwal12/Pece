@@ -1,0 +1,20 @@
+[package]
+name = "tauri-plugin-pece-native"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+links = "tauri-plugin-pece-native"
+description = "Native Android UPI QR scanner, intent launcher, and notification listener bridge for Pece"
+
+[lib]
+name = "tauri_plugin_pece_native"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", default-features = false }
+thiserror = "2"
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }
