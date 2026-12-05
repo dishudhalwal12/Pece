@@ -24,6 +24,12 @@ src-tauri/gen/android/app/src/main/jniLibs/
 src-tauri/gen/android/app/.cxx/
 
 *.apk
+*.aab
 *.ipa
 *.dmg
+*.keystore
+*.jks
+keystore.properties
+.env
+.env.*
 *-figma-export.html
