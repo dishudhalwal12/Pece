@@ -160,7 +160,7 @@ body.is-splash-entering .dock {
     transform 0.52s var(--ease-spring);
 }
 
-/* ═══════════════ 100% Opaque Native iOS Push / Pop Slide ══════════════════ */
+/* ═══════════════ Attached Edge-to-Edge Horizontal Pager Slide ══════════════ */
 
 .screen {
   position: absolute;
@@ -177,18 +177,6 @@ body.is-splash-entering .dock {
   will-change: transform;
 }
 
-/* Dim scrim over the backgrounded card during push/pop */
-.screen::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  z-index: 60;
-  background: rgba(0, 0, 0, 0.25);
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 0.28s var(--ease-spring);
-}
-
 .screen.is-active {
   z-index: 2;
   visibility: visible;
@@ -197,67 +185,55 @@ body.is-splash-entering .dock {
   transform: translate3d(0, 0, 0);
 }
 
-/* Push forward (new card slides in from 100% right -> 0 over outgoing at -24%) */
+/* Push forward (new screen slides 100% -> 0 attached to outgoing 0 -> -100%) */
 .screen.is-push-enter {
-  z-index: 3;
+  z-index: 2;
   visibility: visible;
   pointer-events: none;
   opacity: 1;
   transform: translate3d(100%, 0, 0);
-  box-shadow: -12px 0 32px rgba(0, 0, 0, 0.28);
   transition: none !important;
 }
 
 .screen.is-sliding {
-  z-index: 3;
+  z-index: 2;
   visibility: visible;
   pointer-events: auto;
   opacity: 1;
   transform: translate3d(0, 0, 0);
-  box-shadow: -12px 0 32px rgba(0, 0, 0, 0.28);
   transition: transform 0.28s var(--ease-spring);
 }
 
 .screen.is-push-exit {
-  z-index: 1;
+  z-index: 2;
   visibility: visible;
   pointer-events: none;
   opacity: 1;
-  transform: translate3d(-24%, 0, 0);
+  transform: translate3d(-100%, 0, 0);
   transition: transform 0.28s var(--ease-spring);
 }
 
-.screen.is-push-exit::after {
-  opacity: 1;
-}
-
-/* Pop backward (top card slides out 0 -> 100% right over incoming -24% -> 0) */
+/* Pop backward (outgoing slides 0 -> 100% attached to incoming -100% -> 0) */
 .screen.is-pop-exit {
-  z-index: 3;
+  z-index: 2;
   visibility: visible;
   pointer-events: none;
   opacity: 1;
   transform: translate3d(100%, 0, 0);
-  box-shadow: -12px 0 32px rgba(0, 0, 0, 0.28);
   transition: transform 0.28s var(--ease-spring);
 }
 
 .screen.is-pop-enter {
-  z-index: 1;
+  z-index: 2;
   visibility: visible;
   pointer-events: none;
   opacity: 1;
-  transform: translate3d(-24%, 0, 0);
-  transition: none !important;
-}
-
-.screen.is-pop-enter::after {
-  opacity: 1;
+  transform: translate3d(-100%, 0, 0);
   transition: none !important;
 }
 
 .screen.is-under-slide {
-  z-index: 1;
+  z-index: 2;
   visibility: visible;
   pointer-events: auto;
   opacity: 1;
@@ -265,70 +241,17 @@ body.is-splash-entering .dock {
   transition: transform 0.28s var(--ease-spring);
 }
 
-.screen.is-under-slide::after {
-  opacity: 0;
-  transition: opacity 0.28s var(--ease-spring);
-}
-
-/* Live interactive horizontal swipe transitions (260ms ease-out settle) */
+/* Live interactive horizontal swipe transitions (260ms ease-out settle, attached side-by-side) */
 .screen.is-tab-dragging {
-  z-index: 3;
+  z-index: 2;
   visibility: visible;
   pointer-events: none;
   opacity: 1;
-  transition: none !important;
-}
-
-.screen.is-tab-exit-under {
-  z-index: 1;
-  visibility: visible;
-  pointer-events: none;
-  opacity: 1;
-  transition: none !important;
-}
-
-.screen.is-tab-exit-under::after {
-  opacity: var(--swipe-scrim, 0);
-  transition: none !important;
-}
-
-.screen.is-tab-enter-top {
-  z-index: 3;
-  visibility: visible;
-  pointer-events: none;
-  opacity: 1;
-  box-shadow: -12px 0 32px rgba(0, 0, 0, 0.28);
-  transition: none !important;
-}
-
-.screen.is-tab-exit-top {
-  z-index: 3;
-  visibility: visible;
-  pointer-events: none;
-  opacity: 1;
-  box-shadow: -12px 0 32px rgba(0, 0, 0, 0.28);
-  transition: none !important;
-}
-
-.screen.is-tab-enter-under {
-  z-index: 1;
-  visibility: visible;
-  pointer-events: none;
-  opacity: 1;
-  transition: none !important;
-}
-
-.screen.is-tab-enter-under::after {
-  opacity: var(--swipe-scrim, 0);
   transition: none !important;
 }
 
 .screen.is-tab-settling {
   transition: transform 0.26s cubic-bezier(0.22, 1, 0.36, 1) !important;
-}
-
-.screen.is-tab-settling::after {
-  transition: opacity 0.26s cubic-bezier(0.22, 1, 0.36, 1) !important;
 }
 
 /* ═══════════════ Pinned Top Header + Collapsible Hero Sheets ══════════════ */

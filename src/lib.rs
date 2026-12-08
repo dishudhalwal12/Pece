@@ -93,6 +93,7 @@ struct TabSwipeState {
     tracking: bool,
     active: bool,
     cancelled_by_vertical: bool,
+    touch_id: Option<i32>,
     from_screen: &'static str,
     neighbor: Option<&'static str>,
     start_x: f64,
@@ -110,6 +111,7 @@ impl TabSwipeState {
             tracking: false,
             active: false,
             cancelled_by_vertical: false,
+            touch_id: None,
             from_screen: "wallet",
             neighbor: None,
             start_x: 0.0,
@@ -466,7 +468,7 @@ pub(crate) fn toast(message: &str) {
     });
 }
 
-/* ─────────────────────── 100% Opaque iOS Push/Pop Slide ─────────────────── */
+/* ─────────────── Attached Edge-to-Edge Horizontal Pager Slide ─────────────── */
 
 fn screen_index(screen: &str) -> i32 {
     match screen {
@@ -487,16 +489,11 @@ fn clear_transition_classes(section: &Element) {
         "is-pop-exit",
         "is-under-slide",
         "is-tab-dragging",
-        "is-tab-exit-under",
-        "is-tab-enter-top",
-        "is-tab-exit-top",
-        "is-tab-enter-under",
         "is-tab-settling",
     ] {
         set_class(section, cls, false);
     }
     remove_style_prop(section, "transform");
-    remove_style_prop(section, "--swipe-scrim");
 }
 
 fn close_popovers() {
@@ -571,7 +568,7 @@ fn set_screen(screen: &str) {
     }
 
     if push_forward {
-        // Incoming slides 100% -> 0 on top; outgoing parallaxes 0 -> -24% with dim scrim
+        // Attached forward slide: incoming 100% -> 0 while outgoing 0 -> -100%
         if let Some(in_el) = incoming.as_ref() {
             set_class(in_el, "is-active", false);
             set_class(in_el, "is-push-enter", true);
@@ -587,7 +584,7 @@ fn set_screen(screen: &str) {
             let _ = out_el.set_attribute("aria-hidden", "true");
         }
     } else {
-        // Pop backward: outgoing slides 0 -> 100% on top; incoming slides -24% -> 0 underneath
+        // Attached backward slide: incoming -100% -> 0 while outgoing 0 -> 100%
         if let Some(in_el) = incoming.as_ref() {
             set_class(in_el, "is-active", false);
             set_class(in_el, "is-pop-enter", true);
@@ -687,16 +684,31 @@ fn is_tab_swipe_blocked_target(target: &Element) -> bool {
         .is_some()
 }
 
-fn render_tab_swipe_pose(from: &'static str, dx: f64, settle: bool) -> Option<&'static str> {
+fn find_touch_by_id(touches: &web_sys::TouchList, id: i32) -> Option<web_sys::Touch> {
+    for i in 0..touches.length() {
+        if let Some(t) = touches.item(i) {
+            if t.identifier() == id {
+                return Some(t);
+            }
+        }
+    }
+    None
+}
+
+fn tab_neighbor(from: &'static str, dx: f64) -> Option<&'static str> {
     let idx = screen_index(from);
-    let vw = viewport_width_px();
-    let neighbor = if dx < 0.0 {
+    if dx < 0.0 {
         TAB_ORDER.get((idx + 1) as usize).copied()
     } else if dx > 0.0 && idx > 0 {
         TAB_ORDER.get((idx - 1) as usize).copied()
     } else {
         None
-    };
+    }
+}
+
+fn render_tab_swipe_pose(from: &'static str, dx: f64, settle: bool) -> Option<&'static str> {
+    let vw = viewport_width_px();
+    let neighbor = tab_neighbor(from, dx);
 
     for section in query_all(".screen") {
         let s_name = data(&section, "screen");
@@ -712,49 +724,33 @@ fn render_tab_swipe_pose(from: &'static str, dx: f64, settle: bool) -> Option<&'
     let from_el = screen_element(from)?;
     clear_transition_classes(&from_el);
     set_class(&from_el, "is-active", false);
+    set_class(&from_el, "is-tab-dragging", true);
+    set_class(&from_el, "is-tab-settling", settle);
+    let _ = from_el.set_attribute("aria-hidden", "false");
 
     match neighbor {
         None => {
             let clamped = (dx * 0.28).clamp(-96.0, 96.0);
-            set_class(&from_el, "is-tab-dragging", true);
-            set_class(&from_el, "is-tab-settling", settle);
             set_style_prop(&from_el, "transform", &format!("translate3d({clamped:.2}px, 0, 0)"));
-            let _ = from_el.set_attribute("aria-hidden", "false");
             None
         }
         Some(n_name) => {
             let n_el = screen_element(n_name)?;
             clear_transition_classes(&n_el);
             set_class(&n_el, "is-active", false);
+            set_class(&n_el, "is-tab-dragging", true);
+            set_class(&n_el, "is-tab-settling", settle);
             let _ = n_el.set_attribute("aria-hidden", "false");
-            let _ = from_el.set_attribute("aria-hidden", "false");
 
-            if dx < 0.0 {
-                // Pushing forward into next tab
-                let prog = (-dx / vw).clamp(0.0, 1.0);
-                let out_pct = -prog * 24.0;
-                let in_px = (1.0 - prog) * vw;
-                set_class(&from_el, "is-tab-exit-under", true);
-                set_class(&n_el, "is-tab-enter-top", true);
-                set_class(&from_el, "is-tab-settling", settle);
-                set_class(&n_el, "is-tab-settling", settle);
-                set_style_prop(&from_el, "transform", &format!("translate3d({out_pct:.2}%, 0, 0)"));
-                set_style_prop(&from_el, "--swipe-scrim", &format!("{prog:.3}"));
-                set_style_prop(&n_el, "transform", &format!("translate3d({in_px:.2}px, 0, 0)"));
+            // Keep both screens attached edge-to-edge on the same plane with zero overlap.
+            let clamped_dx = dx.clamp(-vw, vw);
+            let n_x = if clamped_dx < 0.0 {
+                clamped_dx + vw
             } else {
-                // Popping backward into previous tab
-                let prog = (dx / vw).clamp(0.0, 1.0);
-                let out_px = prog * vw;
-                let in_pct = -(1.0 - prog) * 24.0;
-                let scrim = 1.0 - prog;
-                set_class(&from_el, "is-tab-exit-top", true);
-                set_class(&n_el, "is-tab-enter-under", true);
-                set_class(&from_el, "is-tab-settling", settle);
-                set_class(&n_el, "is-tab-settling", settle);
-                set_style_prop(&from_el, "transform", &format!("translate3d({out_px:.2}px, 0, 0)"));
-                set_style_prop(&n_el, "transform", &format!("translate3d({in_pct:.2}%, 0, 0)"));
-                set_style_prop(&n_el, "--swipe-scrim", &format!("{scrim:.3}"));
-            }
+                clamped_dx - vw
+            };
+            set_style_prop(&from_el, "transform", &format!("translate3d({clamped_dx:.2}px, 0, 0)"));
+            set_style_prop(&n_el, "transform", &format!("translate3d({n_x:.2}px, 0, 0)"));
             Some(n_name)
         }
     }
@@ -767,7 +763,7 @@ fn step_tab_swipe(client_x: f64) {
             return (false, st.from_screen, 0.0);
         }
         let now = now_ms();
-        let dt = (now - st.last_t).max(1.0);
+        let dt = (now - st.last_t).max(4.0);
         st.vx = (client_x - st.last_x) / dt;
         st.last_x = client_x;
         st.last_t = now;
@@ -796,29 +792,19 @@ fn end_tab_swipe() {
     }
 
     let vw = viewport_width_px();
-    let idx = screen_index(st.from_screen);
-    let neighbor = st.neighbor.or_else(|| {
-        if st.dx < 0.0 {
-            TAB_ORDER.get((idx + 1) as usize).copied()
-        } else if st.dx > 0.0 && idx > 0 {
-            TAB_ORDER.get((idx - 1) as usize).copied()
-        } else {
-            None
-        }
-    });
-
-    let same_dir_fast = if st.dx < 0.0 {
-        st.vx < -0.35
-    } else {
-        st.vx > 0.35
-    };
-    let commit = neighbor.is_some() && (st.dx.abs() >= vw * 0.28 || (st.dx.abs() >= 36.0 && same_dir_fast));
-
-    let target_dx = if commit {
-        if st.dx < 0.0 { -vw } else { vw }
-    } else {
+    let neighbor = st.neighbor.or_else(|| tab_neighbor(st.from_screen, st.dx));
+    let effective_vx = if now_ms() - st.last_t > 80.0 {
         0.0
+    } else {
+        st.vx
     };
+    let same_dir_fast = if st.dx < 0.0 {
+        effective_vx < -0.35
+    } else {
+        effective_vx > 0.35
+    };
+    let commit = neighbor.is_some()
+        && (st.dx.abs() >= vw * 0.28 || (st.dx.abs() >= 36.0 && same_dir_fast));
 
     let settled_target = if commit {
         neighbor.unwrap_or(st.from_screen)
@@ -849,52 +835,34 @@ fn end_tab_swipe() {
         }
     }
 
-    // Smooth 260ms ease-out settle on compositor
-    if st.dx != 0.0 && neighbor.is_some() {
-        let _ = render_tab_swipe_pose(st.from_screen, if st.dx < 0.0 { -1.0_f64.min(st.dx) } else { 1.0_f64.max(st.dx) }, false);
-        if let Some(from_el) = screen_element(st.from_screen) {
-            let _ = from_el.get_bounding_client_rect();
-        }
+    // Flush current dragged pose before turning on CSS settle transition.
+    if let Some(from_el) = screen_element(st.from_screen) {
+        let _ = from_el.get_bounding_client_rect();
     }
 
     if commit {
-        let dir_dx = if st.dx < 0.0 { target_dx } else { target_dx };
-        if let Some(n_el) = screen_element(settled_target) {
-            if let Some(from_el) = screen_element(st.from_screen) {
-                set_class(&from_el, "is-tab-settling", true);
-                set_class(&n_el, "is-tab-settling", true);
-                if st.dx < 0.0 {
-                    set_style_prop(&from_el, "transform", "translate3d(-24%, 0, 0)");
-                    set_style_prop(&from_el, "--swipe-scrim", "1");
-                    set_style_prop(&n_el, "transform", "translate3d(0px, 0, 0)");
-                } else {
-                    set_style_prop(&from_el, "transform", "translate3d(100%, 0, 0)");
-                    set_style_prop(&n_el, "transform", "translate3d(0%, 0, 0)");
-                    set_style_prop(&n_el, "--swipe-scrim", "0");
-                }
-            }
+        if let (Some(from_el), Some(n_el)) =
+            (screen_element(st.from_screen), screen_element(settled_target))
+        {
+            let from_target = if st.dx < 0.0 { -vw } else { vw };
+            set_class(&from_el, "is-tab-settling", true);
+            set_class(&n_el, "is-tab-settling", true);
+            set_style_prop(&from_el, "transform", &format!("translate3d({from_target:.2}px, 0, 0)"));
+            set_style_prop(&n_el, "transform", "translate3d(0.00px, 0, 0)");
         }
-        let _ = dir_dx;
-    } else if neighbor.is_some() {
+    } else if let Some(n_name) = neighbor {
         if let Some(from_el) = screen_element(st.from_screen) {
             set_class(&from_el, "is-tab-settling", true);
-            set_style_prop(&from_el, "transform", "translate3d(0px, 0, 0)");
-            set_style_prop(&from_el, "--swipe-scrim", "0");
-            if let Some(n_name) = neighbor {
-                if let Some(n_el) = screen_element(n_name) {
-                    set_class(&n_el, "is-tab-settling", true);
-                    if st.dx < 0.0 {
-                        set_style_prop(&n_el, "transform", "translate3d(100%, 0, 0)");
-                    } else {
-                        set_style_prop(&n_el, "transform", "translate3d(-24%, 0, 0)");
-                        set_style_prop(&n_el, "--swipe-scrim", "1");
-                    }
-                }
+            set_style_prop(&from_el, "transform", "translate3d(0.00px, 0, 0)");
+            if let Some(n_el) = screen_element(n_name) {
+                let n_target = if st.dx < 0.0 { vw } else { -vw };
+                set_class(&n_el, "is-tab-settling", true);
+                set_style_prop(&n_el, "transform", &format!("translate3d({n_target:.2}px, 0, 0)"));
             }
         }
     } else if let Some(from_el) = screen_element(st.from_screen) {
         set_class(&from_el, "is-tab-settling", true);
-        set_style_prop(&from_el, "transform", "translate3d(0px, 0, 0)");
+        set_style_prop(&from_el, "transform", "translate3d(0.00px, 0, 0)");
     }
 
     let gen = SCREEN_GENERATION.with(|g| {
@@ -922,6 +890,13 @@ fn wire_tab_swipe() {
         if touch_ev.touches().length() != 1 || is_any_sheet_dragging() {
             return;
         }
+        if document()
+            .body()
+            .map(|b| b.class_list().contains("is-splashing"))
+            .unwrap_or(false)
+        {
+            return;
+        }
         let Some(target) = touch_ev.target().and_then(|t| t.dyn_into::<Element>().ok()) else {
             return;
         };
@@ -937,6 +912,7 @@ fn wire_tab_swipe() {
             let mut st = cell.borrow_mut();
             *st = TabSwipeState::new();
             st.tracking = true;
+            st.touch_id = Some(t.identifier());
             st.start_x = cx;
             st.start_y = cy;
             st.last_x = cx;
@@ -949,11 +925,14 @@ fn wire_tab_swipe() {
         let Ok(touch_ev) = event.dyn_into::<TouchEvent>() else {
             return;
         };
-        let Some(t) = touch_ev.touches().item(0) else {
+        let touches = touch_ev.touches();
+        let touch_id = TAB_SWIPE.with(|cell| cell.borrow().touch_id);
+        let Some(t) = touch_id.and_then(|id| find_touch_by_id(&touches, id)) else {
             return;
         };
         let cx = t.client_x() as f64;
         let cy = t.client_y() as f64;
+        let multi_touch = touches.length() > 1;
 
         let should_lock = TAB_SWIPE.with(|cell| {
             let mut st = cell.borrow_mut();
@@ -964,8 +943,16 @@ fn wire_tab_swipe() {
                 st.pending_x = Some(cx);
                 return (true, false);
             }
+            if multi_touch {
+                st.cancelled_by_vertical = true;
+                return (false, false);
+            }
             let dx = (cx - st.start_x).abs();
             let dy = (cy - st.start_y).abs();
+            if dy > 10.0 && dy > dx * 1.1 {
+                st.cancelled_by_vertical = true;
+                return (false, false);
+            }
             if dx > 10.0 && dx > dy * 1.25 {
                 if is_any_sheet_dragging() {
                     st.cancelled_by_vertical = true;
@@ -975,6 +962,8 @@ fn wire_tab_swipe() {
                 st.pending_x = Some(cx);
                 return (true, true);
             }
+            st.last_x = cx;
+            st.last_t = now_ms();
             (false, false)
         });
 
@@ -982,7 +971,9 @@ fn wire_tab_swipe() {
             return;
         }
         if should_lock.1 {
-            // Cancel any unclaimed vertical sheet drag tracking cleanly
+            // Invalidate any pending settle cleanup timer from a prior swipe/tab switch.
+            SCREEN_GENERATION.with(|g| g.set(g.get().wrapping_add(1)));
+            // Cancel any unclaimed vertical sheet drag tracking cleanly.
             for name in ["wallet", "activity", "profile"] {
                 let rc = sheet_state_for(name);
                 let mut s = rc.borrow_mut();
@@ -1019,8 +1010,21 @@ fn wire_tab_swipe() {
     });
 
     for ev_name in ["touchend", "touchcancel"] {
-        on_with_options(app.unchecked_ref(), ev_name, true, move |_| {
-            end_tab_swipe();
+        on_with_options(app.unchecked_ref(), ev_name, true, move |event| {
+            let Ok(touch_ev) = event.dyn_into::<TouchEvent>() else {
+                end_tab_swipe();
+                return;
+            };
+            let tracked_gone = TAB_SWIPE.with(|cell| {
+                let st = cell.borrow();
+                match st.touch_id {
+                    Some(id) => find_touch_by_id(&touch_ev.touches(), id).is_none(),
+                    None => st.active,
+                }
+            });
+            if tracked_gone {
+                end_tab_swipe();
+            }
         });
     }
 }
