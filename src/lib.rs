@@ -677,7 +677,7 @@ fn is_any_sheet_dragging() -> bool {
 }
 
 fn is_tab_swipe_blocked_target(target: &Element) -> bool {
-    if query("#bottom-sheet.is-open").is_some() {
+    if sheets::is_sheet_open() {
         return true;
     }
     target
@@ -729,32 +729,20 @@ fn render_tab_swipe_pose(from: &'static str, dx: f64, settle: bool) -> Option<&'
             let _ = n_el.set_attribute("aria-hidden", "false");
             let _ = from_el.set_attribute("aria-hidden", "false");
 
-            if dx < 0.0 {
-                // Pushing forward into next tab
-                let prog = (-dx / vw).clamp(0.0, 1.0);
-                let out_pct = -prog * 24.0;
-                let in_px = (1.0 - prog) * vw;
-                set_class(&from_el, "is-tab-exit-under", true);
-                set_class(&n_el, "is-tab-enter-top", true);
-                set_class(&from_el, "is-tab-settling", settle);
-                set_class(&n_el, "is-tab-settling", settle);
-                set_style_prop(&from_el, "transform", &format!("translate3d({out_pct:.2}%, 0, 0)"));
-                set_style_prop(&from_el, "--swipe-scrim", &format!("{prog:.3}"));
-                set_style_prop(&n_el, "transform", &format!("translate3d({in_px:.2}px, 0, 0)"));
+            // Attached paging: both screens share one translation strip, so the
+            // outgoing and incoming edges stay joined while the finger moves.
+            let prog = (dx.abs() / vw).clamp(0.0, 1.0);
+            let (from_pct, neigh_pct) = if dx < 0.0 {
+                (-prog * 100.0, (1.0 - prog) * 100.0)
             } else {
-                // Popping backward into previous tab
-                let prog = (dx / vw).clamp(0.0, 1.0);
-                let out_px = prog * vw;
-                let in_pct = -(1.0 - prog) * 24.0;
-                let scrim = 1.0 - prog;
-                set_class(&from_el, "is-tab-exit-top", true);
-                set_class(&n_el, "is-tab-enter-under", true);
-                set_class(&from_el, "is-tab-settling", settle);
-                set_class(&n_el, "is-tab-settling", settle);
-                set_style_prop(&from_el, "transform", &format!("translate3d({out_px:.2}px, 0, 0)"));
-                set_style_prop(&n_el, "transform", &format!("translate3d({in_pct:.2}%, 0, 0)"));
-                set_style_prop(&n_el, "--swipe-scrim", &format!("{scrim:.3}"));
-            }
+                (prog * 100.0, -(1.0 - prog) * 100.0)
+            };
+            set_class(&from_el, "is-tab-dragging", true);
+            set_class(&n_el, "is-tab-dragging", true);
+            set_class(&from_el, "is-tab-settling", settle);
+            set_class(&n_el, "is-tab-settling", settle);
+            set_style_prop(&from_el, "transform", &format!("translate3d({from_pct:.3}%, 0, 0)"));
+            set_style_prop(&n_el, "transform", &format!("translate3d({neigh_pct:.3}%, 0, 0)"));
             Some(n_name)
         }
     }
@@ -814,12 +802,6 @@ fn end_tab_swipe() {
     };
     let commit = neighbor.is_some() && (st.dx.abs() >= vw * 0.28 || (st.dx.abs() >= 36.0 && same_dir_fast));
 
-    let target_dx = if commit {
-        if st.dx < 0.0 { -vw } else { vw }
-    } else {
-        0.0
-    };
-
     let settled_target = if commit {
         neighbor.unwrap_or(st.from_screen)
     } else {
@@ -849,52 +831,36 @@ fn end_tab_swipe() {
         }
     }
 
-    // Smooth 260ms ease-out settle on compositor
-    if st.dx != 0.0 && neighbor.is_some() {
-        let _ = render_tab_swipe_pose(st.from_screen, if st.dx < 0.0 { -1.0_f64.min(st.dx) } else { 1.0_f64.max(st.dx) }, false);
-        if let Some(from_el) = screen_element(st.from_screen) {
-            let _ = from_el.get_bounding_client_rect();
+    // Attached settle: finish the strip motion in one continuous slide.
+    let from_el = screen_element(st.from_screen);
+    if let Some(from_el) = from_el.as_ref() {
+        set_class(from_el, "is-tab-dragging", false);
+        set_class(from_el, "is-tab-settling", true);
+        let target = if !commit {
+            "0%"
+        } else if st.dx < 0.0 {
+            "-100%"
+        } else {
+            "100%"
+        };
+        set_style_prop(from_el, "transform", &format!("translate3d({target}, 0, 0)"));
+    }
+    if let Some(n_name) = neighbor {
+        if let Some(n_el) = screen_element(n_name) {
+            set_class(&n_el, "is-tab-dragging", false);
+            set_class(&n_el, "is-tab-settling", true);
+            let target = if commit {
+                "0%"
+            } else if st.dx < 0.0 {
+                "100%"
+            } else {
+                "-100%"
+            };
+            set_style_prop(&n_el, "transform", &format!("translate3d({target}, 0, 0)"));
         }
     }
-
-    if commit {
-        let dir_dx = if st.dx < 0.0 { target_dx } else { target_dx };
-        if let Some(n_el) = screen_element(settled_target) {
-            if let Some(from_el) = screen_element(st.from_screen) {
-                set_class(&from_el, "is-tab-settling", true);
-                set_class(&n_el, "is-tab-settling", true);
-                if st.dx < 0.0 {
-                    set_style_prop(&from_el, "transform", "translate3d(-24%, 0, 0)");
-                    set_style_prop(&from_el, "--swipe-scrim", "1");
-                    set_style_prop(&n_el, "transform", "translate3d(0px, 0, 0)");
-                } else {
-                    set_style_prop(&from_el, "transform", "translate3d(100%, 0, 0)");
-                    set_style_prop(&n_el, "transform", "translate3d(0%, 0, 0)");
-                    set_style_prop(&n_el, "--swipe-scrim", "0");
-                }
-            }
-        }
-        let _ = dir_dx;
-    } else if neighbor.is_some() {
-        if let Some(from_el) = screen_element(st.from_screen) {
-            set_class(&from_el, "is-tab-settling", true);
-            set_style_prop(&from_el, "transform", "translate3d(0px, 0, 0)");
-            set_style_prop(&from_el, "--swipe-scrim", "0");
-            if let Some(n_name) = neighbor {
-                if let Some(n_el) = screen_element(n_name) {
-                    set_class(&n_el, "is-tab-settling", true);
-                    if st.dx < 0.0 {
-                        set_style_prop(&n_el, "transform", "translate3d(100%, 0, 0)");
-                    } else {
-                        set_style_prop(&n_el, "transform", "translate3d(-24%, 0, 0)");
-                        set_style_prop(&n_el, "--swipe-scrim", "1");
-                    }
-                }
-            }
-        }
-    } else if let Some(from_el) = screen_element(st.from_screen) {
-        set_class(&from_el, "is-tab-settling", true);
-        set_style_prop(&from_el, "transform", "translate3d(0px, 0, 0)");
+    if let Some(from_el) = from_el {
+        let _ = from_el.get_bounding_client_rect();
     }
 
     let gen = SCREEN_GENERATION.with(|g| {

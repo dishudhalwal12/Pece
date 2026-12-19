@@ -3785,3 +3785,42 @@ html.freeze .screen:not(.is-active) {
   color: #ffffff;
   font-variant-numeric: tabular-nums;
 }
+
+/* ── UI polish fixes ─────────────────────────────────────────────────────── */
+
+/* Keep the search overlay from colliding with the period chip. */
+.spend-period-btn {
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+
+.screen--activity.is-searching .spend-period-btn {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* Expand effective touch targets without changing the visual size. */
+.bottom-sheet__close {
+  position: relative;
+}
+
+.bottom-sheet__close::after {
+  content: "";
+  position: absolute;
+  inset: -6px;
+}
+
+.mini-toggle::after {
+  content: "";
+  position: absolute;
+  inset: -12px -6px;
+}
+
+.composer-add {
+  position: relative;
+}
+
+.composer-add::after {
+  content: "";
+  position: absolute;
+  inset: -3px;
+}

@@ -1478,13 +1478,17 @@ pub fn wire_modals() {
                         TxnKind::Expense => Category::from_lossy(&val_input("#manual-category")),
                     };
                     let autopay = val_input("#manual-autopay") == "1";
-                    store::mutate_state(|s| {
-                        s.add_manual_transaction(&title, amt_paise, cat, kind, autopay);
+                    let added = store::mutate_state(|s| {
+                        s.add_manual_transaction(&title, amt_paise, cat, kind, autopay)
                     });
                     sync_all_views();
                     refresh_activity_filter();
-                    close_sheet();
-                    toast(&format!("Saved {} ({}).", title.trim(), format_inr(amt_paise)));
+                    if added.is_some() {
+                        close_sheet();
+                        toast(&format!("Saved {} ({}).", title.trim(), format_inr(amt_paise)));
+                    } else {
+                        toast("Enter a merchant name first.");
+                    }
                 }
                 _ => {}
             }

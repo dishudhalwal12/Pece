@@ -380,10 +380,12 @@ pub fn sync_profile_hub(state: &CopilotState) {
                 ReminderStatus::Cancelled => ("hub-pill", "Cancelled"),
             };
             html.push_str(&format!(
-                r#"<div class="hub-card"><div><p class="hub-card__title">{}</p><p class="hub-card__meta">{} · Due {}</p></div><button class="{pill_cls} pressable" type="button" data-reminder-toggle="{}">{pill_lbl}</button></div>"#,
+                r#"<div class="hub-card"><div><p class="hub-card__title">{}</p><p class="hub-card__meta">{} · Due {}</p></div><button class="{pill_cls} pressable" type="button" aria-label="{}: {}" data-reminder-toggle="{}">{pill_lbl}</button></div>"#,
                 escape_html(&r.title),
                 format_inr(r.amount_paise),
                 escape_html(&r.due_date),
+                escape_html(&r.title),
+                pill_lbl,
                 escape_html(&r.id)
             ));
         }
@@ -494,7 +496,7 @@ pub fn render_ai_cards(cards: &[pece_core::types::InsightCard]) {
             r##"<span class="brand-badge brand-badge--spotify" aria-hidden="true"><svg viewBox="0 0 24 24"><g transform="rotate(-8 12 12)" fill="none" stroke="#000000" stroke-linecap="round"><path d="M5.6 8.9c4.1-1.2 8.9-.75 12.6 1.3" stroke-width="2.15"/><path d="M6.7 12.45c3.4-.95 7.3-.58 10.35 1.1" stroke-width="1.9"/><path d="M7.75 15.85c2.7-.68 5.65-.38 8.05.92" stroke-width="1.65"/></g></svg></span>"##
         };
         html.push_str(&format!(
-            r#"<article class="suggest-card{extra_cls}" data-insight-txn="{txn_attr}"><p class="suggest-label">{badge}</p><p class="suggest-hero">{hero_html}</p><p class="suggest-subcopy">{headline} · {sub}</p><footer class="suggest-footer">{brand}<button class="mini-toggle is-on pressable" type="button" role="switch" aria-checked="true"><span class="mini-toggle__knob"></span></button></footer></article>"#
+            r#"<article class="suggest-card{extra_cls}" data-insight-txn="{txn_attr}"><p class="suggest-label">{badge}</p><p class="suggest-hero">{hero_html}</p><p class="suggest-subcopy">{headline} · {sub}</p><footer class="suggest-footer">{brand}<button class="mini-toggle is-on pressable" type="button" role="switch" aria-checked="true" aria-label="Apply suggestion: {headline}"><span class="mini-toggle__knob"></span></button></footer></article>"#
         ));
     }
     host.set_inner_html(&html);
