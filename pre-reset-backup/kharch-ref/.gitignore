@@ -1,0 +1,13 @@
+node_modules/
+.env
+.env.local
+.env.*.local
+.DS_Store
+*.jks
+*.keystore
+key.properties
+kharch_mobile/build/
+kharch_mobile/.dart_tool/
+kharch_mobile/android/key.properties
+build/
+.next/
